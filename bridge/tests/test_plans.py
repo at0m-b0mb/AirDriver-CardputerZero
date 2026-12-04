@@ -1,0 +1,153 @@
+"""Plans on this device, and the guards that refuse to touch the board's own Wi-Fi."""
+import os
+import unittest
+
+from airdriver.core.chipset_db import ChipsetDB
+from airdriver.core.detector import Adapter
+from airdriver.core.installer import InstallPlan, Step
+from airdriver.core.system import SystemInfo
+
+from airdriver_cz import assess as A, device as D, plans
+from airdriver_cz.kmod import Claim
+
+DB = ChipsetDB.load()
+INFO = SystemInfo(os="Linux (test)", is_linux=False, distro_id="debian", is_debian_based=True,
+                  arch="aarch64", kernel_release="6.18.39+rpt-rpi-v8", headers_installed=True,
+                  build_tools=True, secure_boot="off", has_internet=True)
+
+
+def adapter(uid, chip):
+    vid, pid = uid.split(":")
+    return Adapter(bus="001", device="004", vid=vid, pid=pid, description=uid,
+                   chipset=DB.get(chip) if chip else None)
+
+
+def board(**kw):
+    d = D.demo()
+    for k, v in kw.items():
+        setattr(d, k, v)
+    return d
+
+
+class OnboardWifiIsOffLimits(unittest.TestCase):
+    def test_plan_that_blacklists_brcmfmac_is_refused(self):
+        plan = InstallPlan(adapter=None, chipset=None, method="dkms_git", summary="x")
+        plan.steps.append(Step(title="blacklist", kind="write", path="/etc/modprobe.d/x.conf",
+                               content="blacklist brcmfmac\n", privileged=True))
+        g = plans.guard(plan, board())
+        self.assertFalse(g.runnable)
+        self.assertIn("brcmfmac", g.refusals[0])
+
+    def test_plan_that_unloads_brcmfmac_is_refused(self):
+        for shell in ("sudo modprobe -r brcmfmac 2>/dev/null || true",
+                      "sudo modprobe -r 'brcmfmac'", "sudo rmmod brcmfmac",
+                      "sudo modprobe --remove brcmfmac"):
+            plan = InstallPlan(adapter=None, chipset=None, method="x", summary="x")
+            plan.steps.append(Step(title="t", shell=shell, privileged=True))
+            self.assertTrue(plans.guard(plan, board()).refusals, shell)
+
+    def test_check_kill_is_refused(self):
+        plan = InstallPlan(adapter=None, chipset=None, method="x", summary="x")
+        plan.steps.append(Step(title="t", shell="sudo airmon-ng check kill"))
+        self.assertTrue(any("NetworkManager" in r for r in plans.guard(plan, board()).refusals))
+
+    def test_removing_a_usb_broadcom_dongle_is_refused(self):
+        """It shares brcmfmac with the board, so removing it would take the board offline."""
+        chip = DB.get("brcmfmac")
+        self.assertIsNotNone(chip, "the database should carry a USB Broadcom family")
+        g = plans.remove_plan(chip, INFO, board())
+        self.assertFalse(g.runnable)
+
+    def test_unrelated_unload_is_allowed(self):
+        plan = InstallPlan(adapter=None, chipset=None, method="x", summary="x")
+        plan.steps.append(Step(title="t", shell="sudo modprobe -r r8188eu 2>/dev/null || true"))
+        self.assertEqual(plans.guard(plan, board()).refusals, [])
+
+    def test_no_onboard_interface_means_nothing_to_protect(self):
+        plan = InstallPlan(adapter=None, chipset=None, method="x", summary="x")
+        plan.steps.append(Step(title="t", shell="sudo modprobe -r brcmfmac"))
+        self.assertEqual(plans.guard(plan, board(onboard=[])).refusals, [])
+
+
+class LoadBeforeBuild(unittest.TestCase):
+    def test_in_kernel_driver_is_loaded_not_built(self):
+        ad = adapter("0bda:8812", "rtl8812au")
+        a = A.assess(A.AdapterFacts("0bda:8812", "x", chipset=ad.chipset,
+                                    claims=[Claim("rtw88_8812au", True, True)]))
+        g = plans.install_plan(ad, a, INFO, board())
+        self.assertEqual(g.plan.method, "kernel_native")
+        self.assertEqual(g.step_timeout, plans.STEP_TIMEOUT)
+        self.assertEqual(g.risks, [])
+        self.assertTrue(any("rtw88_8812au" in s.title for s in g.plan.steps))
+
+    def test_build_is_explicit_and_long(self):
+        ad = adapter("0bda:8812", "rtl8812au")
+        a = A.assess(A.AdapterFacts("0bda:8812", "x", chipset=ad.chipset,
+                                    claims=[Claim("rtw88_8812au", True, True)]))
+        g = plans.install_plan(ad, a, INFO, board(), build=True)
+        self.assertNotEqual(g.plan.method, "kernel_native")
+        self.assertEqual(g.step_timeout, plans.BUILD_STEP_TIMEOUT)
+        self.assertGreater(plans.BUILD_STEP_TIMEOUT, 45 * 60)
+
+    def test_build_risks_are_shown_before_confirming(self):
+        ad = adapter("0bda:8812", "rtl8812au")
+        a = A.assess(A.AdapterFacts("0bda:8812", "x", chipset=ad.chipset, claims=[]))
+        g = plans.install_plan(ad, a, INFO, board(mem_total_mb=384, swap_total_mb=0,
+                                                   disk_free_mb=300))
+        text = " ".join(g.risks)
+        self.assertIn("memory", text)
+        self.assertIn("free", text)
+        self.assertIn("long compile", text)
+
+    def test_unknown_chip_loads_the_kernels_module(self):
+        ad = adapter("aaaa:bbbb", None)
+        a = A.assess(A.AdapterFacts("aaaa:bbbb", "x", claims=[Claim("mt7921u", True, True)]))
+        g = plans.install_plan(ad, a, INFO, board(), firmware_missing=["mediatek/WIFI_RAM_CODE_MT7961_1.bin"])
+        cmds = " ".join(s.shell or "" for s in g.plan.steps)
+        self.assertIn("modprobe mt7921u", cmds)
+        self.assertIn("firmware-mediatek", cmds)
+        self.assertTrue(g.runnable)
+
+    def test_unsupported_has_nothing_to_run(self):
+        ad = adapter("1234:abcd", None)
+        a = A.assess(A.AdapterFacts("1234:abcd", "x"))
+        self.assertFalse(plans.install_plan(ad, a, INFO, board()).runnable)
+
+
+class Tools(unittest.TestCase):
+    def test_installs_only_what_is_missing(self):
+        g = plans.tools_plan(board(iw=True, aircrack=False))
+        self.assertIn("aircrack-ng", g.plan.steps[-1].shell)
+        self.assertNotIn(" iw", g.plan.steps[-1].shell)
+
+    def test_offline_is_refused_with_a_reason(self):
+        g = plans.tools_plan(board(internet=False))
+        self.assertTrue(any("internet" in r for r in g.refusals))
+
+    def test_nothing_missing_is_not_runnable(self):
+        self.assertFalse(plans.tools_plan(board(iw=True, aircrack=True)).runnable)
+
+
+class FirmwarePackages(unittest.TestCase):
+    def test_mapping(self):
+        self.assertEqual(plans.firmware_package("rtw88/rtw8812a_fw.bin"), "firmware-realtek")
+        self.assertEqual(plans.firmware_package("mediatek/WIFI_RAM_CODE_MT7961_1.bin"), "firmware-mediatek")
+        self.assertEqual(plans.firmware_package("htc_9271-1.4.0.fw"), "firmware-atheros")
+        self.assertEqual(plans.firmware_package("rt2870.bin"), "firmware-misc-nonfree")
+        self.assertEqual(plans.firmware_package("unknown/blob.bin"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class CardputerDetection(unittest.TestCase):
+    def test_our_own_launcher_entry_does_not_make_a_cardputer(self):
+        import tempfile
+        from airdriver_cz import device
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "usr/share/APPLaunch/applications"))
+            open(os.path.join(root, "usr/share/APPLaunch/applications/airdriver-cz.desktop"), "w").close()
+            self.assertFalse(device.is_cardputer_zero(root))
+            os.makedirs(os.path.join(root, "usr/share/APPLaunch/bin"))
+            self.assertTrue(device.is_cardputer_zero(root))

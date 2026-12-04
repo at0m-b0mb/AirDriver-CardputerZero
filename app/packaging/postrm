@@ -1,0 +1,11 @@
+#!/bin/sh
+# Purge forgets the radio-test results. Drivers this app installed are NOT
+# removed: they belong to the system now (dkms, apt), and removing a driver
+# someone relies on because they removed a front end would be a surprise.
+set -e
+case "$1" in
+    purge)
+        rm -rf /var/lib/airdriver-cz
+        ;;
+esac
+exit 0

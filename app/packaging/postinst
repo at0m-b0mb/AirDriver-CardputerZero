@@ -1,0 +1,10 @@
+#!/bin/sh
+# Compile the bridge once, as root, so each run on a one-core board does not
+# spend its first second compiling Python. prerm removes what this creates.
+set -e
+case "$1" in
+    configure)
+        python3 -I -m compileall -q /usr/lib/airdriver-cz >/dev/null 2>&1 || true
+        ;;
+esac
+exit 0

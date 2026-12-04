@@ -1,0 +1,214 @@
+"""The verdict for one adapter on this device. Pure: no system calls.
+
+Everything the panel says about an adapter comes from here, so it is the part
+with the most tests. Two rules shape it:
+
+* A claim is not a proof. The chipset database *claims* monitor mode and
+  injection; only the radio test on this device, with the driver that is bound
+  now, *proves* them. The readiness chain keeps the two visibly apart.
+* The least risky working path comes first. On a 512 MB board an out-of-tree
+  build is long and can fail, so when this kernel already has a driver that
+  binds, installing means loading that. The build stays one key away, with
+  the reason to want it stated, never chosen silently.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Optional
+
+from airdriver.core.chipset_db import Chipset
+
+from .kmod import Claim, Firmware, norm
+from .proofs import Proof
+
+# States a chain stage can be in. "claimed" is drawn hollow, "proven" filled.
+PROVEN, CLAIMED, PENDING, NO, UNKNOWN = "proven", "claimed", "pending", "no", "unknown"
+
+#: Chip families AirDriver itself already warns about ("high-power cards like
+#: the AWUS036ACH and AWUS1900 want USB 3.0 or a powered hub"). The Cardputer
+#: Zero's USB-A port has not been measured under that load, on battery or not.
+HIGH_DRAW = {"rtl8812au", "rtl8814au"}
+
+
+@dataclass
+class Stage:
+    key: str
+    label: str
+    state: str
+    detail: str = ""
+
+
+@dataclass
+class AdapterFacts:
+    usb_id: str
+    title: str
+    transport: str = "usb"
+    chipset: Optional[Chipset] = None
+    contested: Optional[dict] = None
+    iface_name: str = ""          # the adapter's OWN interface (never the board's)
+    iface_driver: str = ""
+    claims: list = field(default_factory=list)       # [Claim]
+    firmware: Optional[Firmware] = None              # of the driver that would bind
+    proof: Optional[Proof] = None
+    kernel_source: str = "modules.alias"             # | "reference"
+    kernel: str = ""
+
+
+@dataclass
+class Assessment:
+    verdict: str          # working | load | firmware | build | contested | unsupported
+    headline: str         # short, for the adapter list
+    detail: str           # one or two sentences, for the detail view
+    driver: str = ""      # the module that is bound, or would be
+    driver_source: str = "none"   # bound | in-kernel | out-of-tree | none
+    can_install: bool = False
+    can_build: bool = False
+    stages: list = field(default_factory=list)
+    cautions: list = field(default_factory=list)
+
+    def to_json(self) -> dict:
+        return asdict(self)
+
+
+def _out_of_tree(chip: Optional[Chipset]) -> bool:
+    return bool(chip) and any(d.method != "kernel_native" for d in chip.drivers)
+
+
+def kernel_driver(f: AdapterFacts) -> str:
+    """The in-kernel module that would bind, preferring the one AirDriver names."""
+    wireless = [c for c in f.claims if c.wireless] or list(f.claims)
+    if not wireless:
+        return ""
+    chip = f.chipset
+    if chip and chip.kernel_native:
+        want = norm(chip.kernel_native.module)
+        for c in wireless:
+            if norm(c.module) == want:
+                return c.module
+    exact = [c for c in wireless if c.exact]
+    return (exact or wireless)[0].module
+
+
+def assess(f: AdapterFacts) -> Assessment:
+    chip = f.chipset
+    kdrv = kernel_driver(f)
+    oot = _out_of_tree(chip)
+
+    # --- verdict -------------------------------------------------------------
+    if f.iface_name:
+        a = Assessment("working", f"Working on {f.iface_name}",
+                       f"{f.iface_driver or 'A driver'} is bound and {f.iface_name} exists.",
+                       driver=f.iface_driver, driver_source="bound")
+    elif f.contested:
+        drivers = ", ".join(f.contested.get("drivers", ())) or "more than one driver"
+        a = Assessment("contested", "Ambiguous id",
+                       f"Claimed by {drivers}; the hardware revision decides. "
+                       "AirDriver will not guess, because forcing the wrong driver "
+                       "leaves the adapter with none. Let the kernel bind it.")
+    elif kdrv:
+        if f.firmware is not None and f.firmware.state == "missing":
+            a = Assessment("firmware", "Firmware missing",
+                           f"{kdrv} is in this kernel, but none of the firmware it asks "
+                           f"for is installed ({', '.join(f.firmware.wanted[:2])}).",
+                           driver=kdrv, driver_source="in-kernel", can_install=True)
+        else:
+            a = Assessment("load", "Driver in kernel",
+                           f"This kernel has {kdrv}, which binds to {f.usb_id}. "
+                           "No build needed: install loads it and brings the radio up.",
+                           driver=kdrv, driver_source="in-kernel", can_install=True)
+    elif chip and oot:
+        a = Assessment("build", "Needs a driver build",
+                       f"Nothing in this kernel binds to {chip.name}. AirDriver can "
+                       "build the out-of-tree driver here; on this board that is a "
+                       "long compile.", driver_source="out-of-tree",
+                       can_install=True)
+    else:
+        a = Assessment("unsupported", "No driver here",
+                       f"Neither this kernel nor AirDriver's database has a driver "
+                       f"for {f.usb_id}." + ("" if chip else
+                       " Reporting it helps: airdriver contribute."))
+
+    # B: build the out-of-tree driver even though something else works or loads.
+    # Offered when AirDriver prefers it (the injection-grade chips), or when it
+    # does not list the in-kernel driver for this chip at all.
+    # A bound driver that is not the in-kernel one is already the out-of-tree
+    # driver, so there is nothing better to build.
+    if oot and a.verdict in ("working", "load", "firmware"):
+        native_known = bool(chip.kernel_native) and norm(chip.kernel_native.module) == norm(a.driver)
+        a.can_build = ((bool(chip.prefer_out_of_tree) and native_known)
+                       or (not native_known and a.verdict != "working"))
+    a.can_build = a.can_build or a.verdict == "build"
+
+    a.stages = _stages(f, a)
+    a.cautions = _cautions(f, a)
+    return a
+
+
+def _stages(f: AdapterFacts, a: Assessment) -> list[Stage]:
+    chip = f.chipset
+    st = [Stage("seen", "Seen", PROVEN, f"{f.transport.upper()} {f.usb_id}")]
+
+    if chip:
+        st.append(Stage("known", "Known", PROVEN, chip.name))
+    elif a.verdict == "contested":
+        st.append(Stage("known", "Known", UNKNOWN, "two drivers claim this id"))
+    elif f.claims:
+        st.append(Stage("known", "Known", CLAIMED, "the kernel recognises it"))
+    else:
+        st.append(Stage("known", "Known", NO, "not in the database"))
+
+    drv = {"working": (PROVEN, a.driver),
+           "load": (CLAIMED, f"{a.driver} in kernel"),
+           "firmware": (CLAIMED, f"{a.driver}, no firmware"),
+           "build": (PENDING, "needs building"),
+           "contested": (UNKNOWN, "kernel's choice"),
+           "unsupported": (NO, "none found")}[a.verdict]
+    st.append(Stage("driver", "Driver", *drv))
+    st.append(Stage("iface", "Interface", PROVEN if f.iface_name else PENDING,
+                    f.iface_name or "none yet"))
+
+    proof = f.proof if (f.proof and f.proof.valid_for(f.iface_driver)) else None
+    if proof is not None:
+        st.append(Stage("monitor", "Monitor", PROVEN if proof.monitor else NO,
+                        f"tested {proof.at[:10]}" if proof.monitor else "failed here"))
+    elif chip is not None:
+        st.append(Stage("monitor", "Monitor", CLAIMED if chip.monitor_mode else NO,
+                        "database claim" if chip.monitor_mode else "chip cannot"))
+    else:
+        st.append(Stage("monitor", "Monitor", UNKNOWN, "untested"))
+
+    if proof is not None and proof.injection == "working":
+        st.append(Stage("inject", "Injection", PROVEN, f"tested {proof.at[:10]}"))
+    elif proof is not None and proof.injection == "failed":
+        st.append(Stage("inject", "Injection", NO, "failed here"))
+    elif chip is not None and chip.injection:
+        why = "no AP in range at test" if proof is not None and proof.injection == "no_ap" \
+            else f"database claim ({chip.injection_quality})"
+        st.append(Stage("inject", "Injection", CLAIMED, why))
+    elif chip is not None:
+        st.append(Stage("inject", "Injection", NO, "chip does not inject"))
+    else:
+        st.append(Stage("inject", "Injection", UNKNOWN, "untested"))
+    return st
+
+
+def _cautions(f: AdapterFacts, a: Assessment) -> list[str]:
+    chip = f.chipset
+    out = []
+    if chip and chip.id in HIGH_DRAW:
+        out.append("High-draw adapter. The Cardputer Zero's USB-A port is unmeasured "
+                   "under this load; if it drops out, use a powered hub.")
+    if chip and chip.prefer_out_of_tree and a.driver_source in ("bound", "in-kernel") \
+            and chip.kernel_native and norm(a.driver) == norm(chip.kernel_native.module):
+        out.append(f"{chip.name}'s injection record is with the out-of-tree driver, "
+                   f"not {a.driver}. Build it with B if you need injection.")
+    if chip and a.verdict in ("load", "firmware") and not chip.kernel_native:
+        out.append(f"AirDriver's database does not list {a.driver} for this chip, so "
+                   "monitor mode on it is unverified. B builds the driver it recommends.")
+    if a.verdict == "firmware" and f.firmware:
+        out.append("Missing: " + ", ".join(f.firmware.missing[:3]))
+    if f.kernel_source == "reference":
+        out.append(f"Kernel facts come from the image's pinned {f.kernel} kernel, "
+                   "not from this system.")
+    return out

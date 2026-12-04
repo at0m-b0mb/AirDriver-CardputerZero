@@ -1,0 +1,434 @@
+"""The bridge between the on-device panel and the AirDriver engine.
+
+The panel never parses human text. Every command prints JSON: one document for
+questions (snapshot, lookup, plan, drivers), one JSON object per line for
+anything that runs (run, radio), ending in an ``end`` event that carries the
+verdict. Read-only commands run as the user; anything that changes the system
+refuses unless it is root, which the panel arranges through sudo only after
+the person has seen the plan and confirmed it.
+
+    bridge snapshot                     adapters, device health, kernel table
+    bridge lookup <vid:pid | text>      what AirDriver and this kernel know
+    bridge plan install <vid:pid> [--build]
+    bridge plan tools | rebuild | remove <chipset>
+    bridge run  <same as plan>          (root) executes, streaming events
+    bridge radio <vid:pid>              (root) prove monitor + injection
+    bridge drivers                      DKMS drivers and their kernels
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import sys
+import time
+from typing import Optional
+
+from airdriver import __version__ as ENGINE_VERSION
+from airdriver.core import detector, manage, system, verify
+from airdriver.core.chipset_db import ChipsetDB
+from airdriver.core.installer import Executor
+from airdriver.core.system import SystemInfo
+
+from . import __version__, assess as A, device as D, kmod, plans, proofs, radio
+
+USB_ID = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$")
+CHIPSET_ID = re.compile(r"^[a-z0-9_.-]{2,40}$")
+STEP_HEADER = re.compile(r"^\[(\d+)/(\d+)\]\s+(.*)$")
+
+
+class Stopped(Exception):
+    """The panel asked the run to stop (SIGTERM, relayed by sudo)."""
+
+
+def _on_term(signum, frame):  # noqa: ARG001 - signal handler signature
+    # Once is enough: ignore any repeat, then stop everything this run started.
+    # A step's shell and its children (apt, make, gcc) share our process group;
+    # we ignore the signal ourselves so we live to restore the radio and to
+    # report what happened.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+    except OSError:
+        pass
+    raise Stopped()
+
+
+def _stoppable() -> None:
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_term)
+
+
+STOPPED_NOTE = ("Stopped. If it was in the middle of installing a package, run "
+                "'sudo dpkg --configure -a' before the next install.")
+
+
+def _emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _demo() -> bool:
+    # The same boundary AirDriver uses: demo data only where there is no sysfs.
+    return not detector.have_sysfs()
+
+
+# --------------------------------------------------------------------------- #
+# gathering                                                                   #
+# --------------------------------------------------------------------------- #
+class World:
+    """One consistent reading of the system, shared by every command."""
+
+    def __init__(self, check_internet: bool = True):
+        self.demo = _demo()
+        self.db = ChipsetDB.load()
+        self.device = D.demo() if self.demo else D.gather(check_internet=check_internet)
+        self.table = kmod.load_reference() if self.demo else kmod.load(self.device.kernel)
+        self.adapters = detector.detect(self.db)
+        self.proofs = proofs.load()
+        if self.demo:
+            self.sysinfo = SystemInfo(os="Linux (demo)", is_linux=False, distro_id="debian",
+                                      distro_name=self.device.distro, is_debian_based=True,
+                                      arch="aarch64", kernel_release=self.device.kernel,
+                                      headers_installed=True, build_tools=True,
+                                      secure_boot="off", has_internet=True)
+        else:
+            self.sysinfo = system.gather(check_internet=False)
+            self.sysinfo.has_internet = bool(self.device.internet)
+
+    def facts(self, a) -> A.AdapterFacts:
+        iface = a.bound_interface
+        if iface is not None and not iface.pairable:
+            iface = None   # never the board's own interface
+        claims = []
+        if self.table.source == "modules.alias":
+            claims = self.table.claims_for_modalias(kmod.device_modaliases(a.sysfs_path))
+        if not claims:
+            claims = self.table.claims_for_id(a.usb_id)
+        f = A.AdapterFacts(
+            usb_id=a.usb_id, title=a.title, transport=a.transport, chipset=a.chipset,
+            contested=self.db.contested(a.usb_id) if a.chipset is None else None,
+            iface_name=iface.name if iface else "", iface_driver=iface.driver if iface else "",
+            claims=claims, proof=self.proofs.get(a.usb_id),
+            kernel_source=self.table.source, kernel=self.table.kernel)
+        if not self.demo and not f.iface_name:
+            kdrv = A.kernel_driver(f)
+            if kdrv:
+                f.firmware = kmod.firmware_for(kdrv)
+        return f
+
+    def find(self, usb_id: str):
+        uid = usb_id.lower()
+        for a in self.adapters:
+            if a.usb_id == uid:
+                return a
+        return None
+
+
+def _chip_json(c) -> Optional[dict]:
+    if c is None:
+        return None
+    return {"id": c.id, "name": c.name, "vendor": c.vendor, "wifi": c.wifi, "band": c.band,
+            "monitor_mode": c.monitor_mode, "injection": c.injection,
+            "injection_quality": c.injection_quality,
+            "prefer_out_of_tree": c.prefer_out_of_tree,
+            "examples": list(c.adapters[:4]),
+            "kernel_native": c.kernel_native.module if c.kernel_native else None,
+            "drivers": [d.method for d in c.best_drivers()]}
+
+
+def _adapter_json(w: World, a) -> dict:
+    f = w.facts(a)
+    verdict = A.assess(f)
+    return {
+        "usb_id": a.usb_id, "title": a.title, "description": a.description,
+        "transport": a.transport, "demo": a.is_demo,
+        "chipset": _chip_json(a.chipset), "contested": f.contested,
+        "iface": {"name": f.iface_name, "driver": f.iface_driver,
+                  "mode": a.bound_interface.mode if a.bound_interface else ""} if f.iface_name else None,
+        "kernel_claims": [{"module": c.module, "exact": c.exact, "wireless": c.wireless}
+                          for c in f.claims[:6]],
+        "firmware": ({"state": f.firmware.state, "wanted": f.firmware.wanted[:6],
+                      "missing": f.firmware.missing[:6]} if f.firmware else None),
+        "assessment": verdict.to_json(),
+    }
+
+
+def _rank(a_json: dict) -> tuple:
+    order = {"working": 0, "load": 1, "firmware": 2, "build": 3, "contested": 4, "unsupported": 5}
+    chip = a_json["chipset"] or {}
+    q = {"excellent": 0, "good": 1, "fair": 2, "poor": 3}.get(chip.get("injection_quality") or "", 4)
+    return (order.get(a_json["assessment"]["verdict"], 9), q, a_json["usb_id"])
+
+
+# --------------------------------------------------------------------------- #
+# commands                                                                    #
+# --------------------------------------------------------------------------- #
+def cmd_snapshot(args) -> int:
+    w = World(check_internet=not args.no_internet)
+    adapters = sorted((_adapter_json(w, a) for a in w.adapters), key=_rank)
+    _emit({"t": "snapshot", "bridge": __version__, "engine": ENGINE_VERSION,
+           "demo": w.demo, "at": int(time.time()),
+           "kernel_table": {"kernel": w.table.kernel, "source": w.table.source},
+           "db": {"families": len(w.db), "ids": w.db.usb_id_count()},
+           "device": w.device.to_json(), "adapters": adapters})
+    return 0
+
+
+def cmd_lookup(args) -> int:
+    q = args.query.strip().lower()
+    db = ChipsetDB.load()
+    table = kmod.load_reference() if _demo() else kmod.load()
+    out = {"t": "lookup", "query": q, "kernel_table": {"kernel": table.kernel, "source": table.source},
+           "matches": [], "kernel_claims": [], "contested": None}
+    out["by_id"] = bool(USB_ID.match(q))
+    if USB_ID.match(q):
+        chip = db.match_usb(q)
+        if chip:
+            out["matches"].append(_chip_json(chip))
+        out["contested"] = db.contested(q)
+        out["kernel_claims"] = [{"module": c.module, "exact": c.exact, "wireless": c.wireless}
+                                for c in table.claims_for_id(q)[:6]]
+    elif 2 <= len(q) <= 40:
+        for c in db.all():
+            hay = " ".join([c.id, c.name, c.vendor] + list(c.adapters)).lower()
+            if q in hay:
+                out["matches"].append(_chip_json(c))
+        out["matches"] = out["matches"][:12]
+    # What this kernel would bind for each family: the first of its ids (up to
+    # eight checked, to keep a broad search quick) that an in-kernel wireless
+    # module claims exactly. Empty means none of those ids is claimed here.
+    for m in out["matches"]:
+        chip = db.get(m["id"])
+        m["kernel_here"] = ""
+        for uid in (chip.usb_ids[:8] if chip else ()):
+            hit = next((c for c in table.claims_for_id(uid) if c.exact and c.wireless), None)
+            if hit:
+                m["kernel_here"] = hit.module
+                break
+    _emit(out)
+    return 0
+
+
+def _build_guarded(w: World, args) -> plans.Guarded:
+    if args.kind == "install":
+        a = w.find(args.target or "")
+        if a is None:
+            raise LookupError(f"{args.target} is not plugged in.")
+        f = w.facts(a)
+        verdict = A.assess(f)
+        return plans.install_plan(a, verdict, w.sysinfo, w.device, build=args.build,
+                                  firmware_missing=f.firmware.missing if f.firmware else [])
+    if args.kind == "tools":
+        return plans.tools_plan(w.device)
+    if args.kind == "rebuild":
+        return plans.rebuild_plan(w.sysinfo, w.device)
+    if args.kind == "remove":
+        chip = w.db.get(args.target or "")
+        if chip is None:
+            raise LookupError(f"{args.target} is not a chipset in the database.")
+        return plans.remove_plan(chip, w.sysinfo, w.device)
+    raise LookupError(f"unknown plan kind {args.kind!r}")
+
+
+def _check_target(args) -> Optional[str]:
+    if args.kind == "install" and not USB_ID.match(args.target or ""):
+        return "install needs a vid:pid, such as 0bda:8812"
+    if args.kind == "remove" and not CHIPSET_ID.match(args.target or ""):
+        return "remove needs a chipset id, such as rtl8812au"
+    return None
+
+
+def cmd_plan(args) -> int:
+    bad = _check_target(args)
+    if bad:
+        _emit({"t": "error", "message": bad})
+        return 2
+    w = World()
+    try:
+        g = _build_guarded(w, args)
+    except (LookupError, ValueError) as exc:
+        _emit({"t": "error", "message": str(exc)})
+        return 2
+    _emit({"t": "plan", "kind": args.kind, "target": args.target, "build": args.build,
+           "demo": w.demo, **g.to_json()})
+    return 0
+
+
+def _needs_root(demo: bool) -> bool:
+    return not demo and not (hasattr(os, "geteuid") and os.geteuid() == 0)
+
+
+def cmd_run(args) -> int:
+    bad = _check_target(args)
+    if bad:
+        _emit({"t": "end", "ok": False, "message": bad})
+        return 2
+    w = World()
+    if _needs_root(w.demo):
+        _emit({"t": "end", "ok": False, "code": "needs_root",
+               "message": "Changing drivers needs root; the panel runs this through sudo."})
+        return 3
+    try:
+        g = _build_guarded(w, args)
+    except (LookupError, ValueError) as exc:
+        _emit({"t": "end", "ok": False, "message": str(exc)})
+        return 2
+    plan = g.plan
+    n = len(plan.steps)
+    _emit({"t": "begin", "kind": args.kind, "summary": plan.summary, "steps": n,
+           "demo": w.demo, "warnings": plan.warnings, "risks": g.risks})
+    if not g.runnable:
+        _emit({"t": "end", "ok": False, "message": (g.refusals or ["Nothing to run."])[0],
+               "refused": bool(g.refusals)})
+        return 4
+
+    _stoppable()
+    if w.demo:
+        ok = _demo_run(plan)
+    else:
+        def log(text: str) -> None:
+            for line in str(text).splitlines():
+                m = STEP_HEADER.match(line.strip())
+                if m:
+                    _emit({"t": "step", "i": int(m.group(1)), "n": int(m.group(2)),
+                           "title": m.group(3)})
+                elif line.strip():
+                    _emit({"t": "log", "s": line.rstrip()[:240]})
+        ok = Executor(w.sysinfo, dry_run=False, step_timeout=g.step_timeout).run(plan, log=log)
+
+    end = {"t": "end", "ok": ok, "kind": args.kind, "needs_reboot": plan.needs_reboot}
+    if args.kind == "install" and not w.demo:
+        # Verification is the authority on whether it worked, not the exit codes.
+        time.sleep(2.0)   # give udev a moment to create the interface
+        w2 = World(check_internet=False)
+        a = w2.find(args.target)
+        if a is not None:
+            aj = _adapter_json(w2, a)
+            end["assessment"] = aj["assessment"]
+            end["verdict"] = aj["assessment"]["verdict"]
+            if a.chipset is not None:
+                h = verify.check(a.chipset, w2.sysinfo, usb_id=a.usb_id)
+                end["health"] = {"verdict": h.verdict, "interface": h.interface,
+                                 "module": h.loaded_module,
+                                 "messages": [m for m in h.messages if m.strip()][:6]}
+        else:
+            end["verdict"] = "gone"
+            end["message"] = "The adapter is no longer plugged in."
+    _emit(end)
+    return 0 if ok else 1
+
+
+def _demo_run(plan) -> bool:
+    """The simulator's install: every real step, announced, none executed."""
+    n = len(plan.steps)
+    for i, s in enumerate(plan.steps, 1):
+        _emit({"t": "step", "i": i, "n": n, "title": s.title})
+        first = (s.shell or (f"write {s.path}" if s.path else "")).strip().splitlines()
+        if first:
+            _emit({"t": "log", "s": f"[demo] would run: {first[0][:200]}"})
+        time.sleep(0.35)
+    _emit({"t": "log", "s": "[demo] nothing was executed: this is not a Cardputer Zero."})
+    return True
+
+
+def cmd_radio(args) -> int:
+    if not USB_ID.match(args.usb_id):
+        _emit({"t": "end", "ok": False, "message": "radio needs a vid:pid"})
+        return 2
+    w = World(check_internet=False)
+    a = w.find(args.usb_id)
+    if a is None:
+        _emit({"t": "end", "ok": False, "message": f"{args.usb_id} is not plugged in."})
+        return 2
+    f = w.facts(a)
+    if not f.iface_name:
+        _emit({"t": "end", "ok": False,
+               "message": "This adapter has no interface yet. Install its driver first."})
+        return 2
+    if w.demo:
+        _emit({"t": "end", "ok": False, "demo": True,
+               "message": "The radio test needs a real adapter on a real device."})
+        return 2
+    if _needs_root(w.demo):
+        _emit({"t": "end", "ok": False, "code": "needs_root",
+               "message": "The radio test needs root; the panel runs it through sudo."})
+        return 3
+    _emit({"t": "begin", "kind": "radio", "summary": f"Testing {f.iface_name} ({f.iface_driver})",
+           "steps": 0, "demo": False})
+    onboard = {o.name for o in w.device.onboard}
+    _stoppable()
+    r = radio.test(f.iface_name, f.iface_driver,
+                   lambda s: _emit({"t": "log", "s": s[:240]}), onboard=onboard)
+    if r.refused:
+        _emit({"t": "end", "ok": False, "refused": True, "message": r.refused})
+        return 4
+    p = r.proof()
+    if p is not None:
+        try:
+            proofs.record(a.usb_id, p)
+        except OSError as exc:
+            r.notes.append(f"Could not record the result: {exc}")
+    _emit({"t": "end", "ok": r.monitor, "kind": "radio", "monitor": r.monitor,
+           "injection": r.injection, "restored": r.restored, "notes": r.notes})
+    return 0 if r.monitor else 1
+
+
+def cmd_drivers(args) -> int:
+    if _demo():
+        _emit({"t": "drivers", "demo": True, "kernel": D.demo().kernel, "drivers": [],
+               "messages": ["No DKMS drivers in the simulator."], "healthy": True})
+        return 0
+    db = ChipsetDB.load()
+    info = system.gather(check_internet=False)
+    st = manage.status(db, info)
+    _emit({"t": "drivers", "demo": False, "kernel": st.kernel, "healthy": st.healthy,
+           "drivers": [{"name": d.dkms.name, "version": d.dkms.version, "loaded": d.loaded,
+                        "built_for_running_kernel": d.ok_for_running_kernel,
+                        "chipsets": d.chipsets} for d in st.drivers],
+           "messages": st.messages})
+    return 0
+
+
+def main(argv: Optional[list] = None) -> int:
+    ap = argparse.ArgumentParser(prog="airdriver-cz-bridge", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version",
+                    version=f"airdriver-cz bridge {__version__} (AirDriver engine {ENGINE_VERSION})")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("snapshot")
+    p.add_argument("--no-internet", action="store_true", help="skip the connectivity probe")
+    p.set_defaults(fn=cmd_snapshot)
+    p = sub.add_parser("lookup")
+    p.add_argument("query")
+    p.set_defaults(fn=cmd_lookup)
+    for name, fn in (("plan", cmd_plan), ("run", cmd_run)):
+        p = sub.add_parser(name)
+        p.add_argument("kind", choices=["install", "tools", "rebuild", "remove"])
+        p.add_argument("target", nargs="?")
+        p.add_argument("--build", action="store_true",
+                       help="build the out-of-tree driver even if the kernel has one")
+        p.set_defaults(fn=fn)
+    p = sub.add_parser("radio")
+    p.add_argument("usb_id")
+    p.set_defaults(fn=cmd_radio)
+    p = sub.add_parser("drivers")
+    p.set_defaults(fn=cmd_drivers)
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(args)
+    except BrokenPipeError:
+        return 0
+    except Stopped:
+        _emit({"t": "end", "ok": False, "code": "stopped",
+               "message": STOPPED_NOTE if args.cmd == "run" else
+               ("Stopped. The test tried to put the adapter back in managed mode; "
+                "if it is missing from the network list, re-plug it.")})
+        return 130
+    except Exception as exc:  # noqa: BLE001 - the panel must always get JSON back
+        _emit({"t": "end" if args.cmd in ("run", "radio") else "error", "ok": False,
+               "message": f"internal error: {type(exc).__name__}: {exc}"})
+        return 70

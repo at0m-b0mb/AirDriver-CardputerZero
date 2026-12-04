@@ -1,0 +1,243 @@
+"""Which kernel modules claim a device, and is their firmware on disk?
+
+AirDriver's database answers "what chip is this and which driver is best for
+pentesting". This module answers a narrower and more certain question: does
+the kernel that is actually running have a driver that will bind to it? The
+source is modules.alias, the same table modprobe consults when a device is
+plugged in, so the answer is the kernel's own, not anybody's recollection.
+
+Off-device (the simulator, the tests) that table does not exist, and the
+answer comes from a reference table generated from the kernel package the
+stock Cardputer Zero image pins. It is labelled as such wherever it is used.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import platform
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Optional
+
+DATA = Path(__file__).resolve().parent / "data"
+REFERENCE_KERNEL = "6.18.39+rpt-rpi-v8"
+
+_MODULE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,56}$")
+# Each field is either exactly its width in hex or a lone '*'. A looser class
+# like [0-9A-F*]{1,4} reads "p*d*d" as the product field, because d is a hex
+# digit, and then a vendor-wide alias looks like a product-specific one.
+_USB_ALIAS = re.compile(r"^usb:v([0-9A-F]{4}|\*)p([0-9A-F]{4}|\*)", re.I)
+_PCI_ALIAS = re.compile(r"^pci:v([0-9A-F]{8}|\*)d([0-9A-F]{8}|\*)", re.I)
+
+
+def valid_module(name: str) -> bool:
+    return bool(_MODULE_NAME.match(name or ""))
+
+
+def norm(module: str) -> str:
+    return (module or "").replace("-", "_").lower()
+
+
+@dataclass
+class Claim:
+    module: str
+    exact: bool          # the alias names this exact vendor:product pair
+    wireless: bool       # the module lives under drivers/net/wireless
+
+
+@dataclass
+class KernelTable:
+    """The aliases of one kernel, reduced to what this app asks of them."""
+    kernel: str
+    source: str                       # "modules.alias" | "reference"
+    _usb: list = field(default_factory=list)   # (vid_pat, pid_pat, full_pat, module)
+    _pci: list = field(default_factory=list)
+    _wireless: set = field(default_factory=set)
+    _reference: dict = field(default_factory=dict)  # vid:pid -> [modules]
+
+    # -- lookups ------------------------------------------------------------
+    def claims_for_id(self, usb_id: str) -> list[Claim]:
+        """Modules that claim ``vid:pid``, exact matches first."""
+        vid, _, pid = (usb_id or "").lower().partition(":")
+        if not (re.fullmatch(r"[0-9a-f]{4}", vid) and re.fullmatch(r"[0-9a-f]{4}", pid)):
+            return []
+        if self.source == "reference":
+            return [Claim(m, True, True) for m in self._reference.get(f"{vid}:{pid}", [])]
+        seen: dict[str, Claim] = {}
+        V, P = vid.upper(), pid.upper()
+        for vpat, ppat, _full, mod in self._usb + self._pci:
+            if vpat == "*" and ppat == "*":
+                continue  # class-wide (usb-storage and friends): says nothing about this device
+            vv = V if len(vpat) <= 4 else V.rjust(8, "0")
+            pp = P if len(ppat) <= 4 else P.rjust(8, "0")
+            if fnmatch.fnmatchcase(vv, vpat.upper()) and fnmatch.fnmatchcase(pp, ppat.upper()):
+                exact = "*" not in vpat and "*" not in ppat
+                prev = seen.get(mod)
+                if prev is None or (exact and not prev.exact):
+                    seen[mod] = Claim(mod, exact, norm(mod) in self._wireless)
+        return sorted(seen.values(), key=lambda c: (not c.exact, not c.wireless, c.module))
+
+    def claims_for_modalias(self, modaliases: Iterable[str]) -> list[Claim]:
+        """Exactly what modprobe would match for a plugged-in device."""
+        seen: dict[str, Claim] = {}
+        for alias in modaliases:
+            for vpat, ppat, full, mod in self._usb + self._pci:
+                if vpat == "*" and ppat == "*":
+                    continue
+                if fnmatch.fnmatchcase(alias, full):
+                    exact = "*" not in vpat and "*" not in ppat
+                    if mod not in seen or (exact and not seen[mod].exact):
+                        seen[mod] = Claim(mod, exact, norm(mod) in self._wireless)
+        return sorted(seen.values(), key=lambda c: (not c.exact, not c.wireless, c.module))
+
+
+def _parse_alias_lines(lines: Iterable[str], table: KernelTable) -> None:
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 3 or parts[0] != "alias":
+            continue
+        pattern, mod = parts[1], parts[2]
+        if not valid_module(mod):
+            continue
+        m = _USB_ALIAS.match(pattern)
+        if m:
+            table._usb.append((m.group(1), m.group(2), pattern, mod))
+            continue
+        m = _PCI_ALIAS.match(pattern)
+        if m:
+            table._pci.append((m.group(1), m.group(2), pattern, mod))
+
+
+def _wireless_modules(dep_path: Path) -> set:
+    out = set()
+    try:
+        with open(dep_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                path = line.split(":", 1)[0]
+                if "/net/wireless/" in path:
+                    base = os.path.basename(path).split(".ko", 1)[0]
+                    out.add(norm(base))
+    except OSError:
+        pass
+    return out
+
+
+def load(kernel: Optional[str] = None, modules_root: str = "/lib/modules") -> KernelTable:
+    """The running kernel's table, or the reference table when there is none."""
+    kernel = kernel or platform.release()
+    alias = Path(modules_root) / kernel / "modules.alias"
+    if alias.is_file():
+        table = KernelTable(kernel=kernel, source="modules.alias")
+        with open(alias, encoding="utf-8", errors="replace") as fh:
+            _parse_alias_lines(fh, table)
+        table._wireless = _wireless_modules(Path(modules_root) / kernel / "modules.dep")
+        return table
+    return load_reference()
+
+
+def load_reference() -> KernelTable:
+    path = DATA / f"kernel-{REFERENCE_KERNEL}.json"
+    raw = json.loads(path.read_text())
+    table = KernelTable(kernel=raw["kernel"], source="reference")
+    table._reference = {k: [m for m in v if valid_module(m)] for k, v in raw["ids"].items()}
+    table._wireless = {norm(m) for v in table._reference.values() for m in v}
+    return table
+
+
+# --------------------------------------------------------------------------- #
+# live device facts                                                           #
+# --------------------------------------------------------------------------- #
+def device_modaliases(sysfs_path: str) -> list[str]:
+    """The modalias strings of a USB device's interfaces (or a PCI device)."""
+    if not sysfs_path:
+        return []
+    out = []
+    own = os.path.join(sysfs_path, "modalias")
+    if os.path.isfile(own):
+        out.append(own)
+    base = os.path.basename(sysfs_path)
+    for parent in (sysfs_path, os.path.dirname(sysfs_path)):
+        try:
+            for name in sorted(os.listdir(parent)):
+                if name.startswith(base + ":"):
+                    p = os.path.join(parent, name, "modalias")
+                    if os.path.isfile(p):
+                        out.append(p)
+        except OSError:
+            continue
+    seen, aliases = set(), []
+    for p in out:
+        try:
+            a = open(p, encoding="ascii", errors="replace").read().strip()
+        except OSError:
+            continue
+        if a and a not in seen:
+            seen.add(a)
+            aliases.append(a)
+    return aliases
+
+
+def _run(cmd: list[str], timeout: int = 8) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+
+
+FIRMWARE_ROOTS = ("/lib/firmware", "/usr/lib/firmware")
+_FW_NAME = re.compile(r"^[A-Za-z0-9_./+-]{1,120}$")
+
+
+def module_firmware(module: str) -> list[str]:
+    """Firmware files the module declares it may request (``modinfo -F firmware``)."""
+    if not valid_module(module):
+        return []
+    rc, out = _run(["modinfo", "-F", "firmware", module])
+    if rc != 0:
+        return []
+    names = []
+    for line in out.splitlines():
+        line = line.strip()
+        if line and _FW_NAME.match(line) and ".." not in line and line not in names:
+            names.append(line)
+    return names
+
+
+def firmware_present(name: str, roots: Iterable[str] = FIRMWARE_ROOTS) -> bool:
+    if not _FW_NAME.match(name or "") or ".." in name:
+        return False
+    for root in roots:
+        for suffix in ("", ".xz", ".zst"):
+            if os.path.isfile(os.path.join(root, name + suffix)):
+                return True
+    return False
+
+
+@dataclass
+class Firmware:
+    wanted: list = field(default_factory=list)
+    present: list = field(default_factory=list)
+
+    @property
+    def missing(self) -> list:
+        return [w for w in self.wanted if w not in self.present]
+
+    @property
+    def state(self) -> str:
+        """none (declares nothing) | ok | partial | missing | unknown"""
+        if not self.wanted:
+            return "none"
+        if len(self.present) == len(self.wanted):
+            return "ok"
+        return "partial" if self.present else "missing"
+
+
+def firmware_for(module: str, roots: Iterable[str] = FIRMWARE_ROOTS) -> Firmware:
+    wanted = module_firmware(module)
+    return Firmware(wanted=wanted, present=[w for w in wanted if firmware_present(w, roots)])

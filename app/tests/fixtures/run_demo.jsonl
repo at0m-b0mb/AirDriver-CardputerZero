@@ -1,0 +1,15 @@
+{"t": "begin", "kind": "install", "summary": "In-kernel driver 'ath9k_htc' is available on kernel 6.18.39+rpt-rpi-v8 (>= 2.6.39) — no build needed.", "steps": 6, "demo": true, "warnings": [], "risks": []}
+{"t": "step", "i": 1, "n": 6, "title": "Ensure firmware blob 'htc_9271.fw' is installed"}
+{"t": "log", "s": "[demo] would run: sudo apt-get install -y firmware-atheros"}
+{"t": "step", "i": 2, "n": 6, "title": "Rebuild module dependency map"}
+{"t": "log", "s": "[demo] would run: sudo depmod -a"}
+{"t": "step", "i": 3, "n": 6, "title": "Load driver module 'ath9k_htc'"}
+{"t": "log", "s": "[demo] would run: sudo modprobe ath9k_htc || echo \"[airdriver] modprobe ath9k_htc failed — see the verification report below for why\""}
+{"t": "step", "i": 4, "n": 6, "title": "Unblock wireless radios (rfkill)"}
+{"t": "log", "s": "[demo] would run: sudo rfkill unblock all 2>/dev/null || true"}
+{"t": "step", "i": 5, "n": 6, "title": "Bring up the wireless interface(s)"}
+{"t": "log", "s": "[demo] would run: found=0; for d in /sys/class/net/*/wireless; do [ -e \"$d\" ] || continue; i=$(basename \"$(dirname \"$d\")\"); echo \"[airdriver] ip link set $i up\"; sudo ip link set \"$i\" up 2>/dev/null && found=1; done; ["}
+{"t": "step", "i": 6, "n": 6, "title": "Let NetworkManager manage the adapter"}
+{"t": "log", "s": "[demo] would run: sudo nmcli radio wifi on 2>/dev/null || true"}
+{"t": "log", "s": "[demo] nothing was executed: this is not a Cardputer Zero."}
+{"t": "end", "ok": true, "kind": "install", "needs_reboot": false}

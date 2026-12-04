@@ -1,0 +1,1 @@
+{"t": "drivers", "demo": true, "kernel": "6.18.39+rpt-rpi-v8", "drivers": [], "messages": ["No DKMS drivers in the simulator."], "healthy": true}

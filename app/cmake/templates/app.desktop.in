@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=@APP_DISPLAY_NAME@
+Exec=/usr/bin/airdriver-cz
+Icon=share/images/airdriver-cz_100.png
+Terminal=false
