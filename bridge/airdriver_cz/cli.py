@@ -109,7 +109,7 @@ def device_words(messages, device) -> list:
             m = (m + ". The list updates by itself.") if m else ""
         if device.is_cardputer_zero and "different USB port" in m:
             m = ("If it still doesn't show, try it through a powered USB hub: "
-                 "the USB-A port may not supply what the adapter draws.")
+                 "the board's sockets may not supply what the adapter draws.")
         if m and m not in out:
             out.append(m)
     return out

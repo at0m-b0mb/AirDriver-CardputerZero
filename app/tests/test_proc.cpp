@@ -2,6 +2,7 @@
 #include "check.h"
 #include "proc.h"
 
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <thread>
@@ -90,6 +91,26 @@ int main() {
         CHECK_EQ(lines.size(), size_t(1));
         CHECK(p.stderr_text().empty());
         CHECK_EQ(p.exit_code(), 0);
+    }
+    {
+        // Dropping a runner takes its child with it and collects it: nothing
+        // is left behind, not even a dead entry (kill(pid, 0) still finds
+        // those).
+        pid_t child = 0;
+        {
+            Proc p;
+            std::string err;
+            CHECK(p.start({"/bin/sh", "-c", "echo $$; exec sleep 30"}, nullptr, err));
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (child == 0 && std::chrono::steady_clock::now() < end) {
+                p.poll([&](const std::string& l) { child = static_cast<pid_t>(std::stol(l)); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(child > 0);
+            CHECK(p.running());
+        }
+        CHECK(child > 0 && ::kill(child, 0) == -1);
+        CHECK_EQ(errno, ESRCH);
     }
     {
         std::string s = "secret";

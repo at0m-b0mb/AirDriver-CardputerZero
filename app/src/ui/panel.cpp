@@ -1388,7 +1388,7 @@ void Panel::draw_adapters(lv_obj_t* area) {
         lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_row(col, 2, 0);
-        text(col, "USB-A is off: slide USB-SW to HUB", fonts_.serif, c_.text);
+        text(col, "USB ports are off: slide USB-SW to HUB", fonts_.serif, c_.text);
         usb_switch(col);
         // The lights, drawn as lights: the two that are lit when it worked.
         lv_obj_t* line = bare(col);
@@ -1403,7 +1403,7 @@ void Panel::draw_adapters(lv_obj_t* area) {
             lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
             lv_obj_set_style_bg_color(dot, lv_color_hex(led), 0);
         }
-        lv_obj_t* cap = text(line, "Green and red lit: adapters on USB-A show here.", fonts_.small, c_.text2);
+        lv_obj_t* cap = text(line, "Green and red lit: plugged-in adapters show here.", fonts_.small, c_.text2);
         lv_obj_set_style_margin_left(cap, 3, 0);
         return;
     }
@@ -1441,7 +1441,7 @@ void Panel::draw_adapters(lv_obj_t* area) {
         rect(port, 4, 3, 22, 4, c_.shine);
         lv_obj_t* t = text(col, "Looking for a Wi-Fi adapter", fonts_.serif, c_.text);
         (void)t;
-        std::string sub = "Plug one into the USB-A port. It shows up here by itself.";
+        std::string sub = "Plug one into USB-A or the left USB-C: it shows up here.";
         lv_obj_t* s = text(col, sub, fonts_.small, c_.text2);
         lv_obj_set_style_text_align(s, LV_TEXT_ALIGN_CENTER, 0);
         if (!snap_.device.onboard.empty()) {
@@ -1540,7 +1540,7 @@ void Panel::draw_adapters(lv_obj_t* area) {
         lv_anim_set_playback_duration(&breathe, 900);
         lv_anim_set_repeat_count(&breathe, LV_ANIM_REPEAT_INFINITE);
         lv_anim_start(&breathe);
-        lv_obj_t* w = text(area, "Watching the USB-A port: adapters appear by themselves", fonts_.tiny, c_.text2);
+        lv_obj_t* w = text(area, "Watching both USB sockets: adapters appear by themselves", fonts_.tiny, c_.text2);
         lv_obj_set_pos(w, 22, y);
     }
     if (n > view::kRowsVisible) {

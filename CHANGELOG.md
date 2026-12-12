@@ -13,6 +13,13 @@
 - **"Not answering its driver".** A driver that is bound to an adapter and
   logging a failure every few seconds is shown as that, with the error and
   the count, instead of "Starting" for the minutes the kernel keeps at it.
+- **A dropped helper is collected.** Closing the panel while a bridge call
+  was still ending left it as a dead entry under the launcher until the next
+  boot (five were found on the bench device). The runner now waits up to half
+  a second for its child before letting go.
+- **Both sockets.** The left USB-C socket takes adapters as well as USB-A
+  (hub ports 3 and 2); the pages and cautions now say so instead of "USB-A
+  port".
 - **A question to the bridge has a time limit** (30 s). One that is stuck is
   stopped and the page says so, instead of showing a stale page for ever.
 

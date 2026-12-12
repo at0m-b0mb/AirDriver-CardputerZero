@@ -27,7 +27,7 @@ PROVEN, CLAIMED, PENDING, NO, UNKNOWN = "proven", "claimed", "pending", "no", "u
 
 #: Chip families AirDriver itself already warns about ("high-power cards like
 #: the AWUS036ACH and AWUS1900 want USB 3.0 or a powered hub"). The Cardputer
-#: Zero's USB-A port has not been measured under that load, on battery or not.
+#: Zero's USB sockets have not been measured under that load, on battery or not.
 HIGH_DRAW = {"rtl8812au", "rtl8814au"}
 
 
@@ -256,12 +256,12 @@ def _cautions(f: AdapterFacts, a: Assessment) -> list[str]:
     if a.verdict == "failing" and (f.probe_error is None or f.probe_error in _LINK_ERRORS):
         out.append("An adapter that goes quiet while its driver starts it is usually "
                    "short of power. Try it through a powered USB hub; if it starts "
-                   "there, the USB-A port cannot supply what it draws.")
+                   "there, the Cardputer's own sockets cannot supply what it draws.")
     if a.verdict == "failing":
         out.append("Unplug it and plug it back in to make the kernel try again. "
                    "This list updates by itself.")
     if chip and chip.id in HIGH_DRAW:
-        out.append("High-draw adapter. The Cardputer Zero's USB-A port is unmeasured "
+        out.append("High-draw adapter. The Cardputer Zero's USB sockets are unmeasured "
                    "under this load; if it drops out, use a powered hub.")
     if chip and chip.prefer_out_of_tree and a.driver_source in ("bound", "in-kernel") \
             and chip.kernel_native and norm(a.driver) == norm(chip.kernel_native.module):

@@ -52,17 +52,17 @@ known, a red mark failed here. The verdicts:
 | Won't start | the driver is already loaded and the kernel already tried it on this adapter and gave up; the page gives the kernel's reason, and offers no install because one would change nothing |
 | No driver | neither this kernel nor the database has one |
 
-**The USB-A port.** The Cardputer Zero has one USB controller and a slider,
-USB-SW, that gives it either to the USB-C socket (a link to a computer) or to
-the hub with the USB-A port. With the slider on USB the port is off and no
-adapter can appear, so instead of an empty list the page says so and shows the
-slider moving to HUB. It knows from the USB bus: with the port on, the board's
+**The USB sockets.** The Cardputer Zero has one USB controller and a slider,
+USB-SW, that gives it either to a link to a computer or to the board's hub.
+The hub carries the two sockets an adapter can go into: USB-A, and the USB-C
+on the left. With the slider on USB both are off and no adapter can appear, so instead of an empty list the page says so and shows the
+slider moving to HUB. It knows from the USB bus: with the sockets on, the board's
 own hub is there.
 
 **Detail.** The kernel module that would claim it (read from this kernel's
 own `modules.alias`, the way `modprobe` matches), the chipset's claimed
-capabilities, missing firmware, and cautions: high-draw adapters on an
-unmeasured USB-A port, an injection record that belongs to the out-of-tree
+capabilities, missing firmware, and cautions: high-draw adapters on the
+board's unmeasured sockets, an injection record that belongs to the out-of-tree
 driver rather than the in-kernel one, and so on.
 
 **Lookup.** Type any vid:pid or name to see what AirDriver and this kernel
@@ -276,8 +276,8 @@ a Wi-Fi adapter: a container has none.
 
 ## What it cannot know
 
-- Whether the USB-A port can power a given adapter. It warns for adapters
-  known to draw a lot; it has not measured the port.
+- Whether the board's sockets can power a given adapter. It warns for
+  adapters known to draw a lot; it has not measured them.
 - Whether injection works before the radio test has run, and the injection
   test needs an access point within range to answer.
 - Whether an out-of-tree build will fit in memory before it starts. It shows
@@ -290,7 +290,7 @@ Before calling 0.1.0 working on a Cardputer Zero. Seen on the device on
 timed); in 6, the right password ran an install to its result from the
 launcher (a wrong password was not tried, and no adapter reached Working);
 and for 11, one adapter: an MT7921AU that the in-kernel mt7921u cannot start
-on the USB-A port (probe error -110, while the battery was charging; not yet
+on either socket (probe error -110, while the battery was charging; not yet
 tried through a powered hub). Everything else is open.
 
 1. Install the .deb; the launcher shows AirDriver with its icon within a few seconds.
@@ -309,7 +309,7 @@ tried through a powered hub). Everything else is open.
 9. Esc during a long step stops it and the result says so. (Covered by
    `tools/sudo-e2e.sh` for apt steps; a driver compile has not been stopped for real.)
 10. Device page: real MemTotal and swap; the build warning matches them.
-11. High-draw adapter (RTL8812AU, RTL8814AU) on the USB-A port: note whether it browns out.
+11. High-draw adapter (RTL8812AU, RTL8814AU) on either socket: note whether it browns out.
 12. Monitor mode with rtw88: record which chips pass.
 13. Hold X on the Device page: it keeps scrolling. Hold Y on a plan: it runs once.
 14. After closing the app, its log line `lvgl pool: peak N KB of M KB` (journal)

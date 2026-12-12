@@ -37,8 +37,18 @@ void wipe(std::string& s) {
 
 Proc::~Proc() {
     if (pid_ > 0) {
+        // Ask it to stop and wait a moment for it to go. A child left behind
+        // un-reaped is handed to the launcher when the panel exits, and the
+        // launcher never collects it: it stays in the process table as a dead
+        // entry until the next boot. No SIGKILL here: under sudo that would
+        // cut the bridge off from the signal it stops its own children on.
         terminate();
-        reap(false);
+        for (int i = 0; i < 100 && pid_ > 0; ++i) {
+            reap(false);
+            if (pid_ > 0) {
+                usleep(5000);
+            }
+        }
     }
     close_fd(out_);
     close_fd(err_fd_);
