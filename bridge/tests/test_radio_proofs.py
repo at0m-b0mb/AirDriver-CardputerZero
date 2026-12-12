@@ -120,3 +120,70 @@ class ProofStore(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheInjectionTestKeepsItsVerdict(unittest.TestCase):
+    """Found on the device: aireplay-ng was killed at its time limit and its
+    output, "Injection is working!" included, was dropped with it."""
+
+    WORKING = lambda self, text: "injection is working" in text.lower()   # noqa: E731
+
+    def test_it_stops_at_the_verdict_instead_of_waiting_for_the_end(self):
+        import time
+        logged = []
+        began = time.monotonic()
+        out, timed_out = radio._watch(
+            ["sh", "-c", "echo Trying broadcast probe requests...; echo 'Injection is working!'; sleep 30"],
+            logged.append, 20, self.WORKING)
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertFalse(timed_out)
+        self.assertEqual(radio.classify_injection(out), "working")
+        self.assertIn("  Injection is working!", logged)
+
+    def test_what_was_printed_before_the_time_ran_out_is_kept(self):
+        out, timed_out = radio._watch(
+            ["sh", "-c", "echo Trying broadcast probe requests...; echo 'No Answer...'; sleep 30"],
+            lambda s: None, 1.5, self.WORKING)
+        self.assertTrue(timed_out)
+        self.assertEqual(radio.classify_injection(out), "no_ap")
+
+    def test_a_program_that_ends_by_itself_is_read_to_the_end(self):
+        out, timed_out = radio._watch(["sh", "-c", "printf 'one\\ntwo'"], lambda s: None, 10, self.WORKING)
+        self.assertFalse(timed_out)
+        self.assertEqual(out, "one\ntwo")
+
+    def test_a_missing_program_is_untested_not_a_crash(self):
+        out, timed_out = radio._watch(["airdriver-no-such-tool"], lambda s: None, 5, self.WORKING)
+        self.assertEqual((out, timed_out), ("", False))
+        self.assertEqual(radio.classify_injection(out), "untested")
+
+    def test_nothing_is_left_running(self):
+        import subprocess
+        marker = "airdriver-watch-test-%d" % os.getpid()
+        radio._watch(["sh", "-c", f"echo start; exec sleep 41 # {marker}"], lambda s: None, 1, self.WORKING)
+        left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
+        self.assertEqual(left, [])
+
+    def _test_with(self, script, limit):
+        def fake_run(cmd, **kw):
+            out = ""
+            if cmd[:2] == ["iw", "dev"] and cmd[-1] == "info":
+                out = "\ttype monitor\n"
+            return mock.Mock(returncode=0, stdout=out, stderr="")
+        with mock.patch.object(radio.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(radio.shutil, "which", side_effect=lambda t: "/x/" + t), \
+             mock.patch.object(radio, "_line_buffered", side_effect=lambda cmd: ["sh", "-c", script]), \
+             mock.patch.object(radio, "INJECTION_SECONDS", limit), \
+             mock.patch.object(radio, "default_route_ifaces", return_value={"wlan0"}), \
+             mock.patch.object(radio.time, "sleep"):
+            return radio.test("wlan1", "mt7921u", lambda s: None, onboard={"wlan0"})
+
+    def test_a_verdict_followed_by_a_long_tour_is_working(self):
+        r = self._test_with("echo 'Injection is working!'; sleep 30", 20)
+        self.assertTrue(r.monitor)
+        self.assertEqual(r.injection, "working")
+
+    def test_out_of_time_with_no_verdict_is_untested_and_says_so(self):
+        r = self._test_with("echo Trying; sleep 30", 1)
+        self.assertEqual(r.injection, "untested")      # not "failed": nothing failed
+        self.assertTrue(any("no verdict" in n for n in r.notes), r.notes)

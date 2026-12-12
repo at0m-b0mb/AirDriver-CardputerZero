@@ -41,7 +41,7 @@ STATE_ENV = "AIRDRIVER_CZ_STATE"
 VERSION = 1
 
 #: Directories whose every file is pictured.
-CONFIG_DIRS = ("/etc/modprobe.d", "/etc/modules-load.d")
+CONFIG_DIRS = ("/etc/modprobe.d", "/etc/modules-load.d", "/etc/udev/rules.d")
 #: Directories whose immediate entries are pictured (a DKMS tree, a source tree).
 TOP_DIRS = ("/usr/src", "/var/lib/dkms")
 #: A configuration file larger than this is not kept for putting back.
@@ -79,7 +79,8 @@ def allowed_file(path: str) -> bool:
         return False
     if os.path.normpath(path) != path:
         return False
-    roots = ("/etc/modprobe.d/", "/etc/modules-load.d/", "/lib/firmware/", "/usr/lib/firmware/",
+    roots = ("/etc/modprobe.d/", "/etc/modules-load.d/", "/etc/udev/rules.d/",
+             "/lib/firmware/", "/usr/lib/firmware/",
              "/lib/modules/", "/usr/lib/modules/")
     return any(path.startswith(r) and len(path) > len(r) for r in roots)
 
@@ -551,6 +552,8 @@ def undo_script(led: Ledger, *, owned: Callable[[list], set] = dpkg_owned) -> st
             left.append(d)
     if led.dkms or led.files or led.dirs:
         lines.append("command -v depmod >/dev/null 2>&1 && depmod -a >/dev/null 2>&1 || true")
+    if any(p.startswith("/etc/udev/rules.d/") for p in list(led.files) + list(led.config)):
+        lines.append("command -v udevadm >/dev/null 2>&1 && udevadm control --reload >/dev/null 2>&1 || true")
     if left:
         lines.append("echo 'These were made while a driver was installed and may belong to the packages below,'")
         lines.append("echo 'so they are left for the package removal. Delete any that remain afterwards:'")

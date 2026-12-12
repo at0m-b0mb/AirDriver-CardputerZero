@@ -11,6 +11,9 @@ the person has seen the plan and confirmed it.
     bridge lookup <vid:pid | text>      what AirDriver and this kernel know
     bridge plan install <vid:pid> [--build]
     bridge plan tools | rebuild | remove <chipset>
+    bridge plan btoff <vid:pid>         turn off a combo adapter's Bluetooth half
+    bridge plan restore                 take away everything AirDriver added
+    bridge plan restart                 restart the board
     bridge run  <same as plan> [--expect <digest>]
                                         (root) executes, streaming events; with
                                         --expect, only the plan that was reviewed
@@ -115,6 +118,13 @@ def device_words(messages, device) -> list:
     return out
 
 
+# Runs that add nothing to the system, so no picture is taken round them: the
+# undo, and a restart (whose "after" picture would be taken as it goes down).
+UNLEDGERED = ("restore", "restart")
+DEMO_STUCK_ENV = "AIRDRIVER_CZ_DEMO_STUCK"
+DEMO_WORKING_ENV = "AIRDRIVER_CZ_DEMO_WORKING"
+
+
 def _demo() -> bool:
     # The same boundary AirDriver uses: demo data only where there is no sysfs.
     return not detector.have_sysfs()
@@ -132,6 +142,21 @@ class World:
         self.device = D.demo() if self.demo else D.gather(check_internet=check_internet)
         self.table = kmod.load_reference() if self.demo else kmod.load(self.device.kernel)
         self.adapters = detector.detect(self.db)
+        # One read of the kernel log for everything a snapshot asks of it.
+        self.klog = None if self.demo else kmod.kernel_log()
+        self.device.usb_fault = kmod.host_faults(self.klog)
+        if self.demo and os.environ.get(DEMO_STUCK_ENV):
+            # Simulator: the stuck USB port, with the adapter it was measured
+            # with (a Wi-Fi + Bluetooth combo) as the only one plugged in.
+            self.device.usb_fault = 6
+            combo = detector.Adapter(
+                bus="001", device="004", vid="0e8d", pid="7961",
+                description="MediaTek MT7921AU 802.11ax and Bluetooth",
+                chipset=self.db.match_usb("0e8d:7961"), is_demo=True)
+            # =pair: beside an adapter that is up, as on the bench.
+            keep = [a for a in self.adapters if a.usb_id == "0cf3:9271"] \
+                if os.environ.get(DEMO_STUCK_ENV) == "pair" else []
+            self.adapters = keep + [combo]
         if self.demo and os.environ.get(D.DEMO_PORT_ENV) in ("off", "empty"):
             self.adapters = []       # simulator: the empty Adapters page
         self.proofs = proofs.load()
@@ -160,6 +185,11 @@ class World:
             iface_name=iface.name if iface else "", iface_driver=iface.driver if iface else "",
             claims=claims, proof=self.proofs.get(a.usb_id),
             kernel_source=self.table.source, kernel=self.table.kernel)
+        if self.demo and a.usb_id == "0cf3:9271" and (
+                os.environ.get(DEMO_WORKING_ENV) or os.environ.get(DEMO_STUCK_ENV) == "pair"):
+            # Simulator only: an adapter that is up, so the radio test's
+            # screens can be reached.
+            f.iface_name, f.iface_driver = "wlan1", A.kernel_driver(f)
         if not self.demo and not f.iface_name:
             kdrv = A.kernel_driver(f)
             if kdrv:
@@ -169,12 +199,24 @@ class World:
                 f.module_loaded = kmod.module_loaded(kdrv)
                 f.driver_bound = kmod.norm(kdrv) in kmod.bound_drivers(a.sysfs_path)
                 if f.module_loaded and not f.driver_bound:
-                    f.probe_error = kmod.probe_error(a.sysfs_path, kdrv)
+                    f.probe_error = kmod.probe_error(a.sysfs_path, kdrv, log=self.klog)
                 elif f.module_loaded:
-                    f.stalled, f.probe_error = kmod.probe_trouble(a.sysfs_path, kdrv)
+                    f.stalled, f.probe_error = kmod.probe_trouble(a.sysfs_path, kdrv, log=self.klog)
+        elif self.demo and os.environ.get(DEMO_STUCK_ENV) and a.usb_id == "0e8d:7961":
+            # Simulator only: a combo adapter on a stuck USB port.
+            f.module_loaded, f.driver_bound, f.stalled, f.probe_error = True, True, 14, -110
+            f.bt_ifaces = 3
+            # =btoff: the same, after its Bluetooth half was turned off.
+            f.bt_off = os.environ.get(DEMO_STUCK_ENV) == "btoff"
         elif self.demo and os.environ.get("AIRDRIVER_CZ_DEMO_FAILING") and A.kernel_driver(f):
             # Simulator only: show an adapter whose driver loaded and gave up.
             f.module_loaded, f.driver_bound, f.probe_error = True, False, -110
+        if not self.demo and a.transport == "usb":
+            f.bt_ifaces = kmod.bluetooth_interfaces(a.sysfs_path)
+            f.bt_off = os.path.exists(plans.bt_rule_path(a.usb_id))
+        # Seen on this board's controller; not claimed for any other.
+        f.bt_risk = bool(self.device.is_cardputer_zero)
+        f.usb_fault = self.device.usb_fault
         return f
 
     def find(self, usb_id: str):
@@ -216,7 +258,7 @@ def _adapter_json(w: World, a) -> dict:
 
 def _rank(a_json: dict) -> tuple:
     order = {"working": 0, "starting": 1, "load": 2, "firmware": 3, "build": 4,
-             "contested": 5, "failing": 6, "unsupported": 7}
+             "contested": 5, "stuck": 6, "failing": 6, "unsupported": 7}
     chip = a_json["chipset"] or {}
     q = {"excellent": 0, "good": 1, "fair": 2, "poor": 3}.get(chip.get("injection_quality") or "", 4)
     return (order.get(a_json["assessment"]["verdict"], 9), q, a_json["usb_id"])
@@ -309,8 +351,19 @@ def _build_guarded(w: World, args) -> plans.Guarded:
         verdict = A.assess(f)
         return plans.install_plan(a, verdict, w.sysinfo, w.device, build=args.build,
                                   firmware_missing=f.firmware.missing if f.firmware else [])
+    if args.kind == "btoff":
+        a = w.find(args.target or "")
+        if a is None:
+            raise LookupError(f"{args.target} is not plugged in.")
+        f = w.facts(a)
+        verdict = A.assess(f)
+        return plans.bt_off_plan(a, a.usb_id, a.title, w.device, bt_ifaces=f.bt_ifaces,
+                                 already=f.bt_off, stuck=verdict.verdict == "stuck",
+                                 driver_loaded=not w.demo and kmod.module_loaded("btusb"))
     if args.kind == "tools":
         return plans.tools_plan(w.device)
+    if args.kind == "restart":
+        return plans.restart_plan(w.device)
     if args.kind == "rebuild":
         return plans.rebuild_plan(w.sysinfo, w.device)
     if args.kind == "remove":
@@ -322,8 +375,8 @@ def _build_guarded(w: World, args) -> plans.Guarded:
 
 
 def _check_target(args) -> Optional[str]:
-    if args.kind == "install" and not USB_ID.match(args.target or ""):
-        return "install needs a vid:pid, such as 0bda:8812"
+    if args.kind in ("install", "btoff") and not USB_ID.match(args.target or ""):
+        return f"{args.kind} needs a vid:pid, such as 0bda:8812"
     if args.kind == "remove" and not CHIPSET_ID.match(args.target or ""):
         return "remove needs a chipset id, such as rtl8812au"
     return None
@@ -398,7 +451,7 @@ def cmd_run(args) -> int:
                            "title": m.group(3)})
                 elif line.strip():
                     _emit({"t": "log", "s": mask_addresses(line.rstrip())[:240]})
-        if args.kind != "restore":
+        if args.kind not in UNLEDGERED:
             # Picture the system before this run, so that whatever it adds can
             # be taken away again. Settled in `finally`: a run that fails or is
             # stopped half way has still added things.
@@ -406,7 +459,7 @@ def cmd_run(args) -> int:
         try:
             ok = Executor(w.sysinfo, dry_run=False, step_timeout=g.step_timeout).run(plan, log=log)
         finally:
-            if args.kind != "restore":
+            if args.kind not in UNLEDGERED:
                 ledger.settle()
 
     end = {"t": "end", "ok": ok, "kind": args.kind, "needs_reboot": plan.needs_reboot}
@@ -422,6 +475,21 @@ def cmd_run(args) -> int:
         else:
             end["ok"] = ok = True
             end["message"] = "Nothing AirDriver added is left on this system."
+    if args.kind == "restart" and ok:
+        end["message"] = "The Cardputer is restarting."
+    if args.kind == "btoff":
+        # The rule being there is the authority, not the exit codes: udev reads
+        # a changed rule by itself, so a reload that failed has lost nothing.
+        there = w.demo or os.path.exists(plans.bt_rule_path(args.target))
+        end["ok"] = ok = bool(there)
+        if not there:
+            end["message"] = "The rule was not written, so nothing changed."
+        elif plan.needs_reboot:
+            end["message"] = ("Its Bluetooth half is now off. That takes effect when the "
+                              "Cardputer restarts: leave the adapter in.")
+        else:
+            end["message"] = ("Its Bluetooth half is now off. Unplug the adapter and plug "
+                              "it back in for that to take effect.")
     if args.kind == "install" and not w.demo:
         # Verification is the authority on whether it worked, not the exit codes.
         time.sleep(2.0)   # give udev a moment to create the interface
@@ -563,7 +631,7 @@ def main(argv: Optional[list] = None) -> int:
     p.set_defaults(fn=cmd_lookup)
     for name, fn in (("plan", cmd_plan), ("run", cmd_run)):
         p = sub.add_parser(name)
-        p.add_argument("kind", choices=["install", "tools", "rebuild", "remove", "restore"])
+        p.add_argument("kind", choices=["install", "tools", "rebuild", "remove", "restore", "btoff", "restart"])
         p.add_argument("target", nargs="?")
         p.add_argument("--build", action="store_true",
                        help="build the out-of-tree driver even if the kernel has one")

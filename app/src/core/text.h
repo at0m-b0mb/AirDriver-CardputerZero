@@ -17,6 +17,7 @@ inline const char* verdict_word(const std::string& v) {
     if (v == "working") return "Working";
     if (v == "starting") return "Starting";
     if (v == "failing") return "Won't start";
+    if (v == "stuck") return "USB stuck";
     if (v == "load") return "Load";
     if (v == "firmware") return "Firmware";
     if (v == "build") return "Build";
@@ -28,7 +29,7 @@ inline const char* verdict_word(const std::string& v) {
 inline Tone verdict_tone(const std::string& v) {
     if (v == "working") return Tone::Good;
     if (v == "load" || v == "firmware" || v == "starting") return Tone::Accent;
-    if (v == "failing") return Tone::Bad;
+    if (v == "failing" || v == "stuck") return Tone::Bad;
     if (v == "build" || v == "contested") return Tone::Caution;
     if (v == "unsupported") return Tone::Bad;
     return Tone::Neutral;

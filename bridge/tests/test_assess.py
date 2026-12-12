@@ -217,3 +217,69 @@ class StillTryingAndGettingNowhere(unittest.TestCase):
     def test_a_quiet_bound_driver_is_starting(self):
         self.assertEqual(self._bound().verdict, "starting")
         self.assertEqual(self._bound(stalled=2, probe_error=-110).verdict, "starting")
+
+
+class AStuckUsbPort(unittest.TestCase):
+    """Measured on a Cardputer Zero with an MT7921AU: its Bluetooth half's
+    driver resets the adapter until the USB controller is stuck, and then the
+    Wi-Fi driver's requests time out. That is not "short of power"."""
+
+    CLAIM = [Claim("mt7921u", True, True)]
+
+    def combo(self, **kw):
+        base = dict(claims=self.CLAIM, module_loaded=True, driver_bound=True, stalled=14,
+                    probe_error=-110, bt_ifaces=3, bt_risk=True, usb_fault=6, transport="usb")
+        base.update(kw)
+        return A.assess(facts("0e8d:7961", **base))
+
+    def test_a_stalling_driver_on_a_faulted_controller_is_stuck_not_failing(self):
+        a = self.combo()
+        self.assertEqual(a.verdict, "stuck")
+        self.assertIn("restart", a.detail)
+        self.assertIn("Bluetooth half", a.detail)
+        self.assertTrue(a.can_bt_off)
+        self.assertFalse(a.can_install)
+        self.assertFalse(any("power" in c for c in a.cautions), a.cautions)
+        self.assertEqual(stage(a, "driver").state, A.NO)
+
+    def test_a_driver_that_gave_up_on_a_faulted_controller_is_stuck_too(self):
+        a = self.combo(driver_bound=False, stalled=0)
+        self.assertEqual(a.verdict, "stuck")
+
+    def test_without_a_logged_fault_it_stays_failing(self):
+        a = self.combo(usb_fault=0)
+        self.assertEqual(a.verdict, "failing")
+        # the Bluetooth half is named first, as the usual cause on this board
+        self.assertIn("Bluetooth half", a.cautions[0])
+        self.assertTrue(a.can_bt_off)
+
+    def test_a_fault_alone_does_not_condemn_a_working_adapter(self):
+        a = self.combo(iface_name="wlan1", iface_driver="mt7921u", stalled=0, probe_error=None)
+        self.assertEqual(a.verdict, "working")
+        self.assertTrue(a.can_bt_off)          # still worth doing: the next plug-in loads btusb
+        self.assertTrue(any("K turns that half off" in c for c in a.cautions))
+
+    def test_a_driver_still_starting_is_not_called_stuck(self):
+        a = self.combo(stalled=0, probe_error=None)
+        self.assertEqual(a.verdict, "starting")
+
+    def test_once_the_half_is_off_it_is_not_offered_again(self):
+        a = self.combo(bt_off=True)
+        self.assertEqual(a.verdict, "stuck")
+        self.assertFalse(a.can_bt_off)
+        self.assertIn("already off", a.detail)
+        b = self.combo(bt_off=True, iface_name="wlan1", iface_driver="mt7921u", stalled=0,
+                       probe_error=None, usb_fault=0)
+        self.assertEqual(b.verdict, "working")
+        self.assertTrue(any("Undo" in c for c in b.cautions))
+
+    def test_no_bluetooth_half_no_offer(self):
+        a = self.combo(bt_ifaces=0)
+        self.assertEqual(a.verdict, "stuck")
+        self.assertFalse(a.can_bt_off)
+        self.assertNotIn("Bluetooth", a.detail)
+
+    def test_it_is_only_claimed_for_this_board(self):
+        a = self.combo(bt_risk=False, usb_fault=0)
+        self.assertFalse(a.can_bt_off)
+        self.assertFalse(any("Bluetooth" in c for c in a.cautions))

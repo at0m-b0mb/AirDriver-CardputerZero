@@ -287,3 +287,20 @@ class Places(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AUdevRuleIsPicturedToo(unittest.TestCase):
+    def test_a_new_rule_is_a_file_undo_may_delete(self):
+        rule = "/etc/udev/rules.d/60-airdriver-cz-bluetooth-off-0e8d-7961.rules"
+        after = pic(packages=dict(BEFORE.packages), dkms=[], modules=list(BEFORE.modules),
+                    files=list(BEFORE.files) + [rule], dirs=list(BEFORE.dirs),
+                    config=dict(BEFORE.config, **{rule: b64("x\n")}))
+        led = L.difference(BEFORE, after, owned=NOTHING_OWNED)
+        self.assertEqual(led.files, [rule])
+        self.assertEqual(led.config, {})          # new, not changed: deleted, not written back
+        self.assertIn("/etc/udev/rules.d", L.CONFIG_DIRS)
+
+    def test_udev_rules_elsewhere_are_not_ours_to_delete(self):
+        for p in ("/usr/lib/udev/rules.d/80-drivers.rules", "/etc/udev/rules.d",
+                  "/etc/udev/rules.d/", "/etc/udev/rules.d/../hwdb.d/x", "/etc/udev/udev.conf"):
+            self.assertFalse(L.allowed_file(p), p)

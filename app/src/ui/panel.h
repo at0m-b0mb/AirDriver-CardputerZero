@@ -67,7 +67,7 @@ public:
 
 private:
     struct Job;
-    enum class RunKind { Install, Build, Radio, Tools, Rebuild, Restore };
+    enum class RunKind { Install, Build, Radio, Tools, Rebuild, Restore, BtOff, Restart };
     bool from_device() const;
 
     // bridge
@@ -82,7 +82,8 @@ private:
     void watch_hotplug();
 
     // flow
-    void begin_plan(RunKind kind);
+    void begin_plan(RunKind kind, bool for_adapter = false);
+    bool tools_missing() const;
     void confirm_run();
     void start_run(std::string* password);
     bool passwordless_sudo();
@@ -109,6 +110,9 @@ private:
     bool scrolls() const;
     void draw_chain(lv_obj_t* col, const core::Assessment& as);
     const char* detail_primary() const;
+    bool bt_off_first(const core::Adapter& a) const;
+    bool restart_first(const core::Adapter& a) const;
+    bool restart_due() const;
     void scroll(int dy);
     const core::Adapter* selected() const;
 
@@ -150,6 +154,9 @@ private:
 
     // run flow
     RunKind run_kind_ = RunKind::Install;
+    // A tools install or a restart that was started from an adapter's pages,
+    // not from the Device page: it goes back to that adapter afterwards.
+    bool from_adapter_ = false;
     std::string run_target_;
     core::Plan plan_;
     std::vector<std::string> plan_args_;   // the plan question whose answer is wanted

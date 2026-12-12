@@ -16,7 +16,9 @@ The board's own interface is refused before anything runs.
 
 from __future__ import annotations
 
+import os
 import re
+import select
 import shutil
 import subprocess
 import time
@@ -62,6 +64,76 @@ def _run(cmd: list[str], log: Log, timeout: int = 20) -> tuple[int, str]:
     for line in out.splitlines()[-12:]:
         log("  " + line)
     return p.returncode, out
+
+
+#: How long the injection test may run. aireplay-ng says whether injection
+#: works within a few seconds, then goes on to test every access point in
+#: range one by one, which in a busy place takes minutes.
+INJECTION_SECONDS = 60
+
+
+def _watch(cmd: list[str], log: Log, timeout: float,
+           done: Callable[[str], bool]) -> tuple[str, bool]:
+    """Run a command, logging what it prints as it prints it, until it ends,
+    `done(everything so far)` is true, or the time is up. Returns what it
+    printed and whether the time ran out.
+
+    Found on the device: the injection test was killed at its time limit and
+    everything it had printed was dropped with it, verdict included. So the
+    output is read as it comes and kept whatever ends the run.
+    """
+    log("$ " + " ".join(cmd))
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL)
+    except OSError:
+        log(f"  {cmd[0]} is not installed")
+        return "", False
+    text, pending, timed_out = "", b"", False
+    deadline = time.monotonic() + timeout
+    try:
+        fd = p.stdout.fileno()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            ready, _, _ = select.select([fd], [], [], min(left, 0.5))
+            if not ready:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break                      # it ended by itself
+            pending += chunk
+            *lines, pending = pending.split(b"\n")
+            for raw in lines:
+                line = raw.decode("utf-8", "replace").rstrip("\r")
+                text += line + "\n"
+                if line.strip():
+                    log("  " + line.strip())
+            if done(text):
+                break
+    finally:
+        # Also on a stop from the panel, which arrives here as an exception.
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        p.stdout.close()
+    if pending.strip():
+        text += pending.decode("utf-8", "replace")
+    if timed_out:
+        log(f"  stopped after {int(timeout)} s")
+    return text.strip(), timed_out
+
+
+def _line_buffered(cmd: list[str]) -> list[str]:
+    """A program writing to a pipe keeps its lines back until it has a
+    bufferful; stdbuf makes it hand over each line as it is written."""
+    return ["stdbuf", "-oL", "-eL", *cmd] if shutil.which("stdbuf") else cmd
 
 
 def iface_type(iface: str) -> str:
@@ -133,8 +205,17 @@ def test(iface: str, driver: str, log: Log, *, onboard: set[str]) -> RadioResult
         if not r.monitor:
             r.notes.append(f"{driver} did not accept monitor mode on {iface}.")
         elif shutil.which("aireplay-ng"):
-            _rc, out = _run(["aireplay-ng", "--test", iface], log, timeout=45)
+            # Stop at the verdict: what follows it is a tour of every access
+            # point in range, which adds nothing to "does injection work".
+            out, timed_out = _watch(_line_buffered(["aireplay-ng", "--test", iface]), log,
+                                    INJECTION_SECONDS,
+                                    lambda text: "injection is working" in text.lower())
             r.injection = classify_injection(out)
+            if timed_out and r.injection not in ("working", "no_ap"):
+                # Out of time with no verdict is not a failed injection.
+                r.injection = "untested"
+                r.notes.append(f"The injection test gave no verdict in {INJECTION_SECONDS} "
+                               "seconds and was stopped. Try it again.")
             if r.injection == "no_ap":
                 r.notes.append("No access point answered, so injection could not be "
                                "tested. Try again near one.")

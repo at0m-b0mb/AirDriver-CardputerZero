@@ -235,6 +235,7 @@ def plain_words(plan: InstallPlan) -> None:
         plan.summary = _METHOD_SUMMARY[plan.method].format(chip=chip)
     elif plan.method == "rebuild":
         plan.summary = "Rebuild the built drivers for the kernel this board is running."
+    # bt_off and restore word their own summaries.
 
 
 def guard(plan: InstallPlan, device: Device, *, build: bool = False) -> Guarded:
@@ -400,6 +401,11 @@ def _counted(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
+# udev re-reads its rules by itself when a file changes; this only makes it
+# prompt. Where there is no udev (a container) there is nothing to tell.
+_UDEV_RELOAD = "if command -v udevadm >/dev/null 2>&1; then udevadm control --reload; fi"
+
+
 def restore_plan(led: "L.Ledger", device: Device) -> Guarded:
     """Remove what the ledger holds: exactly that, in the order that leaves
     nothing half removed. `led` is what is still on the system."""
@@ -478,6 +484,9 @@ def restore_plan(led: "L.Ledger", device: Device) -> Guarded:
     for d in led.dirs:
         plan.steps.append(Step(title=f"Delete {d}", shell=f"rm -rf -- {q(d)}",
                                privileged=True, optional=True))
+    if any(p.startswith(BT_RULES_DIR + "/") for p in list(led.files) + list(led.config)):
+        plan.steps.append(Step(title="Tell the system its rules changed", shell=_UDEV_RELOAD,
+                               privileged=True, optional=True))
     if led.dkms or led.files or led.dirs or led.packages:
         plan.steps.append(Step(title="Rebuild module dependency map",
                                shell="if command -v depmod >/dev/null 2>&1; then depmod -a; fi",
@@ -495,6 +504,97 @@ def restore_plan(led: "L.Ledger", device: Device) -> Guarded:
     if modules:
         plan.warnings.append("A driver this kernel ships loads again by itself the next time "
                              "its adapter is plugged in. That is how the board was before.")
+    return guard(plan, device)
+
+
+# --------------------------------------------------------------------------- #
+# a combo adapter's Bluetooth half                                            #
+# --------------------------------------------------------------------------- #
+BT_RULES_DIR = "/etc/udev/rules.d"
+_USB_ID = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
+_PLAIN = re.compile(r"[^A-Za-z0-9 ._+/()-]")
+
+
+def bt_rule_path(usb_id: str, rules_dir: str = BT_RULES_DIR) -> str:
+    """Where the rule for one adapter lives. Before 80-drivers.rules, so it is
+    applied before udev would load btusb for the interface."""
+    vid, pid = usb_id.lower().split(":")
+    return os.path.join(rules_dir, f"60-airdriver-cz-bluetooth-off-{vid}-{pid}.rules")
+
+
+def bt_rule(usb_id: str, title: str = "") -> str:
+    """A udev rule that leaves the Bluetooth interfaces of one adapter model
+    unused: no driver may bind to them, and btusb is not loaded for them.
+    Only interfaces of that vendor:product with the Bluetooth class match;
+    the adapter's Wi-Fi interface and every other Bluetooth device are not
+    touched."""
+    if not _USB_ID.match(usb_id.lower()):
+        raise ValueError(f"{usb_id!r} is not a vid:pid")
+    vid, pid = usb_id.lower().split(":")
+    name = _PLAIN.sub("", title or "")[:60].strip() or "this adapter"
+    return (
+        f"# Written by AirDriver. Keeps the Bluetooth half of {name} ({vid}:{pid}) unused.\n"
+        "# On this board that half's driver (btusb) resets the adapter in a loop, which\n"
+        "# leaves the USB controller stuck and the adapter's Wi-Fi unable to start.\n"
+        "# Delete this file, or use Undo in AirDriver, to give the Bluetooth half back.\n"
+        'ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", '
+        f'ATTRS{{idVendor}}=="{vid}", ATTRS{{idProduct}}=="{pid}", '
+        'ATTR{bInterfaceClass}=="e0", ATTR{bInterfaceSubClass}=="01", '
+        'ATTR{bInterfaceProtocol}=="01", ENV{MODALIAS}="", ATTR{authorized}="0"\n')
+
+
+def bt_off_plan(adapter, usb_id: str, title: str, device: Device, *, bt_ifaces: int,
+                already: bool, stuck: bool, driver_loaded: bool = False) -> Guarded:
+    """Turn off the Bluetooth half of a Wi-Fi + Bluetooth adapter on this board.
+
+    The rule acts when the adapter is next plugged in. Two cases need a
+    restart instead: the USB port is stuck (a plug-in would not be noticed),
+    or btusb is already loaded (the kernel hands it the adapter before the
+    rule is read, and taking it away again is the very thing that sticks the
+    port)."""
+    plan = InstallPlan(adapter=adapter, chipset=adapter.chipset if adapter else None,
+                       method="bt_off",
+                       summary=f"Turn off the Bluetooth half of {title}, so that its Wi-Fi can start.",
+                       needs_reboot=bool(stuck or driver_loaded))
+    if not bt_ifaces:
+        plan.summary = f"{title} has no Bluetooth half."
+        plan.steps.append(Step(title="Nothing to turn off", kind="note"))
+        return guard(plan, device)
+    if already:
+        plan.summary = f"The Bluetooth half of {title} is already turned off."
+        plan.steps.append(Step(title="Nothing to change", kind="note"))
+        return guard(plan, device)
+    path = bt_rule_path(usb_id)
+    plan.steps.append(Step(title="Write a rule that keeps its Bluetooth half unused",
+                           kind="write", path=path, content=bt_rule(usb_id, title),
+                           privileged=True))
+    plan.steps.append(Step(title="Tell the system to read the new rule", shell=_UDEV_RELOAD,
+                           privileged=True, optional=True))
+    plan.steps.append(Step(title="The Wi-Fi half and other Bluetooth devices are not touched",
+                           kind="note"))
+    if stuck:
+        plan.warnings.append("The USB port is stuck now. The adapter can start once the "
+                             "Cardputer has restarted; leave it plugged in.")
+    elif driver_loaded:
+        plan.warnings.append("The Bluetooth driver is already loaded, so this takes effect "
+                             "when the Cardputer restarts.")
+    else:
+        plan.warnings.append("It takes effect the next time the adapter is plugged in: "
+                             "unplug it and plug it back in afterwards.")
+    plan.warnings.append("Undo on the Device page removes the rule again.")
+    return guard(plan, device)
+
+
+def restart_plan(device: Device) -> Guarded:
+    """Restart the board. Asked for by the owner, reviewed like any plan: the
+    panel never restarts anything by itself."""
+    plan = InstallPlan(adapter=None, chipset=None, method="restart",
+                       summary="Restart the Cardputer now. Everything running on it stops, "
+                               "and it comes back by itself in about half a minute.",
+                       needs_reboot=False)
+    plan.steps.append(Step(title="Restart the Cardputer", shell="systemctl reboot",
+                           privileged=True))
+    plan.warnings.append("Leave the adapters plugged in.")
     return guard(plan, device)
 
 

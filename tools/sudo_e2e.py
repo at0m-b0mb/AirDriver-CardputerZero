@@ -150,6 +150,29 @@ open({TREE!r} + "/dkms.conf", "w").write("PACKAGE_NAME=e2e\\n")
 ledger.settle()
 """
 
+RULE = "/etc/udev/rules.d/60-airdriver-cz-bluetooth-off-0e8d-7961.rules"
+# Turning a combo adapter's Bluetooth half off, as the bridge's own run does
+# it: the same plan, the same executor, between the same two pictures. There
+# is no adapter in a container, so the adapter is named here instead of found.
+BT_OFF = """
+import sys
+sys.path.insert(0, "/usr/lib/airdriver-cz")
+from airdriver.core.detector import Adapter
+from airdriver.core.installer import Executor
+from airdriver_cz import cli, ledger, plans
+w = cli.World(check_internet=False)
+a = Adapter(bus="001", device="004", vid="0e8d", pid="7961", description="e2e")
+g = plans.bt_off_plan(a, "0e8d:7961", "MediaTek MT7921AU", w.device, bt_ifaces=3,
+                      already=False, stuck=True)
+assert g.runnable, g.refusals
+ledger.begin("btoff", "0e8d:7961")
+try:
+    ok = Executor(w.sysinfo, dry_run=False, step_timeout=g.step_timeout).run(g.plan, log=lambda s: None)
+finally:
+    ledger.settle()
+sys.exit(0 if ok else 1)
+"""
+
 
 def undo_checks(base, original):
     """A real install, then the undo: the system must be what it was."""
@@ -168,12 +191,27 @@ def undo_checks(base, original):
     check("the created file and tree are in the ledger, the changed setting with its old text",
           CREATED in led["files"] and TREE in led["dirs"] and EXISTING in led["config"],
           json.dumps({k: led[k] for k in ("files", "dirs")}) + str(list(led["config"])))
+    r = as_root([PYTHON, "-I", "-c", BT_OFF])
+    check("the Bluetooth-off plan runs as root and writes its one rule",
+          r.returncode == 0 and os.path.isfile(RULE), r.stderr[-300:])
+    rule = open(RULE).read() if os.path.isfile(RULE) else ""
+    live = [ln for ln in rule.splitlines() if ln and not ln.startswith("#")]
+    check("the rule is one line, for that adapter's Bluetooth interfaces only",
+          len(live) == 1 and 'ATTRS{idVendor}=="0e8d"' in live[0] and 'ATTRS{idProduct}=="7961"' in live[0]
+          and 'ATTR{bInterfaceClass}=="e0"' in live[0] and 'ATTR{authorized}="0"' in live[0], rule[-300:])
+    st = os.stat(RULE) if os.path.isfile(RULE) else None
+    check("the rule is root's and not writable by anyone else",
+          st is not None and st.st_uid == 0 and not (st.st_mode & 0o022), oct(st.st_mode) if st else "missing")
+    led = json.loads(open(STATE + "/ledger.json").read())
+    check("the rule is in the ledger as a created file", RULE in led["files"] and RULE not in led["config"],
+          str(led["files"]))
     check("the purge script parses",
           subprocess.run(["sh", "-n", STATE + "/undo.sh"], capture_output=True).returncode == 0)
+    check("the purge script would delete the rule", f"rm -f -- {RULE}" in open(STATE + "/undo.sh").read())
 
     snap = ask("snapshot", "--no-internet")
     check("the panel is told how much was added",
-          snap["added"]["packages"] == len(added) and snap["added"]["files"] == 2
+          snap["added"]["packages"] == len(added) and snap["added"]["files"] == 3
           and snap["added"]["config"] == 1 and snap["added"]["lasting"], str(snap["added"]))
 
     plan = ask("plan", "restore")
@@ -181,7 +219,7 @@ def undo_checks(base, original):
     purge = " ".join(s["cmd"] for s in plan["steps"] if "apt-get purge" in s["cmd"])
     check("the undo plan, asked without root, names what goes",
           plan["runnable"] and " iw " in purge + " " and CREATED in titles and TREE in titles
-          and EXISTING in titles, titles[:400])
+          and EXISTING in titles and RULE in titles, titles[:600])
     check("a link a package made for itself is not listed as AirDriver's file",
           "regulatory.db" not in titles, titles[:400])
     code, events, _, err, _ = run(SUDO + ["run", "restore", "--expect", "0" * 16], password=PASSWORD)
@@ -197,6 +235,7 @@ def undo_checks(base, original):
           now == base, f"extra {sorted(now - base)}, missing {sorted(base - now)}")
     check("the file and the tree it created are gone",
           not os.path.exists(CREATED) and not os.path.exists(TREE))
+    check("the Bluetooth-off rule is gone", not os.path.exists(RULE))
     check("the setting it changed is back as it was", open(EXISTING).read() == original)
     check("AirDriver's own records are gone", not os.path.exists(STATE))
     check("the undo says nothing is left", end.get("left", {}).get("lasting") is False, str(end))
@@ -209,12 +248,15 @@ def purge_checks(base, original):
     plan = ask("plan", "tools")
     code, events, _, err, _ = run(SUDO + ["run", "tools", "--expect", plan["digest"]], password=PASSWORD)
     r = as_root([PYTHON, "-I", "-c", LEAVE_FILES])
+    r2 = as_root([PYTHON, "-I", "-c", BT_OFF])
     check("things are added again for the purge", code == 0 and r.returncode == 0 and have("iw")
-          and os.path.exists(CREATED), err[-200:] + r.stderr[-200:])
+          and os.path.exists(CREATED) and r2.returncode == 0 and os.path.exists(RULE),
+          err[-200:] + r.stderr[-200:] + r2.stderr[-200:])
     r = as_root(["sh", "/src/app/packaging/postrm", "purge"])
     check("the purge script runs clean", r.returncode == 0, r.stderr[-300:])
     check("purge deletes the file and the tree AirDriver created",
           not os.path.exists(CREATED) and not os.path.exists(TREE))
+    check("purge deletes the Bluetooth-off rule", not os.path.exists(RULE))
     check("purge puts the changed setting back", open(EXISTING).read() == original)
     check("purge removes AirDriver's records", not os.path.exists(STATE))
     check("purge names the packages it cannot remove and how to",
@@ -303,6 +345,20 @@ def main():
     plan = json.loads(subprocess.run([PYTHON, "-I", BRIDGE, "plan", "tools"],
                                      capture_output=True, text=True).stdout)
     check("with nothing missing there is nothing to run", not plan["runnable"])
+
+    # A restart: reviewed like any plan. A container cannot restart, so what
+    # is proven here is the consent and that nothing is left half recorded.
+    plan = ask("plan", "restart")
+    check("the restart plan, asked without root, is one step",
+          plan["runnable"] and [s["cmd"] for s in plan["steps"]] == ["systemctl reboot"], json.dumps(plan)[:300])
+    code, events, _, err, _ = run(SUDO + ["run", "restart", "--expect", "0" * 16], password=PASSWORD)
+    check("a restart that is not the reviewed one is refused",
+          (events[-1] if events else {}).get("code") == "plan_changed", str(events[-1:]))
+    code, events, _, err, _ = run(SUDO + ["run", "restart", "--expect", plan["digest"]], password=PASSWORD)
+    end = events[-1] if events else {}
+    check("a restart that cannot happen says so instead of Done",
+          end.get("t") == "end" and end.get("ok") is False, f"exit {code}, {end}, {err[-200:]!r}")
+    check("a restart leaves no half-recorded run behind", not os.path.exists(STATE + "/pending.json"))
 
     undo_checks(base, original)
     purge_checks(base, original)

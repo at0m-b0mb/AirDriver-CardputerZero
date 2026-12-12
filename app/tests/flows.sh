@@ -72,5 +72,57 @@ expect "with the USB-A port off the switch page is all there is" "$out" page=ada
 out="$(run empty 'enter,i' AIRDRIVER_CZ_DEMO_PORT=empty)"
 expect "an empty live port is not the switch page" "$out" page=adapters flow=none adapters=0 port=on
 
+# 7. The stuck USB port. Enter on the adapter is "Bluetooth off", not an
+#    install; the plan is reviewed, Y runs it, and the run is the btoff one.
+out="$(run stuck 'enter,enter' AIRDRIVER_CZ_DEMO_STUCK=1)"
+expect "on a stuck port Enter opens the Bluetooth-off plan" "$out" flow=review run=btoff plan=bt_off fault=6
+out="$(run stuck-run 'enter,enter,y,wait,wait,wait,wait' AIRDRIVER_CZ_DEMO_STUCK=1)"
+expect "the Bluetooth-off plan runs to its result" "$out" flow=result run=btoff end=ok
+out="$(run stuck-keys 'enter,i,b,t' AIRDRIVER_CZ_DEMO_STUCK=1)"
+expect "install, build and radio test are not offered on a stuck port" "$out" flow=detail fault=6
+# K is the same step by its own key, and without the fault nothing offers it.
+out="$(run stuck-k 'enter,k' AIRDRIVER_CZ_DEMO_STUCK=1)"
+expect "K opens the Bluetooth-off plan too" "$out" flow=review run=btoff
+out="$(run plain-k 'enter,k')"
+expect "K does nothing for an adapter with no Bluetooth half" "$out" flow=detail fault=0
+
+# 8. The radio test wants tools this board does not have. I on its review
+#    opens the tools install, which runs and comes back to the adapter (not
+#    to the Device page), where Enter is the test again.
+out="$(run radio-tools 'enter,enter,i' AIRDRIVER_CZ_DEMO_WORKING=1)"
+expect "I on the radio test opens the tools install" "$out" page=adapters flow=review run=tools plan=tools
+out="$(run radio-tools-run 'enter,enter,i,y,wait,wait,wait,wait,enter' AIRDRIVER_CZ_DEMO_WORKING=1)"
+expect "after installing, the panel is back on the adapter" "$out" page=adapters flow=detail run=tools
+out="$(run radio-tools-esc 'enter,enter,i,esc' AIRDRIVER_CZ_DEMO_WORKING=1)"
+expect "Esc on that install goes back to the adapter" "$out" page=adapters flow=detail
+# From the Device page the same install still ends on the Device page.
+out="$(run device-tools 'tab,tab,t,y,wait,wait,wait,wait,enter')"
+expect "tools installed from the Device page end there" "$out" page=device flow=none run=tools
+# I means install tools only on the radio test, never on another plan.
+out="$(run build-i 'down,enter,b,i')"
+expect "I on a build plan does nothing" "$out" flow=review run=build
+
+# 9. A restart, where one is needed. The Bluetooth-off result offers R, which
+#    opens a reviewed restart; Y runs it. Once the Bluetooth half is off, Enter
+#    on the stuck adapter is the restart itself.
+out="$(run restart-offer 'enter,enter,y,wait,wait,wait,wait,r' AIRDRIVER_CZ_DEMO_STUCK=1)"
+expect "R on a result that needs a restart opens the restart plan" "$out" flow=review run=restart plan=restart
+out="$(run restart-run 'enter,enter,y,wait,wait,wait,wait,r,y,wait,wait,wait' AIRDRIVER_CZ_DEMO_STUCK=1)"
+expect "the restart is reviewed and runs" "$out" flow=result run=restart end=ok
+out="$(run restart-no 'enter,enter,y,wait,wait,wait,wait,r,n' AIRDRIVER_CZ_DEMO_STUCK=1)"
+expect "N on the restart goes back to the adapter and restarts nothing" "$out" page=adapters flow=detail run=restart
+out="$(run restart-first 'enter,enter' AIRDRIVER_CZ_DEMO_STUCK=btoff)"
+expect "stuck with its Bluetooth half already off: Enter is the restart" "$out" flow=review run=restart plan=restart
+out="$(run restart-none 'enter,i,y,wait,wait,wait,wait,r')"
+expect "R on a result that needs no restart does nothing" "$out" flow=result run=install end=ok
+out="$(run restart-twice 'enter,enter,y,wait,wait,wait,wait,r,y,wait,wait,wait,r' AIRDRIVER_CZ_DEMO_STUCK=1)"
+expect "the restart's own result does not offer another" "$out" flow=result run=restart
+
+# 10. Light or dark from the first page: D switches, and D again switches back.
+out="$(run dark-first 'd')"
+expect "D on the Adapters page switches to dark" "$out" page=adapters flow=none theme=dark
+out="$(run dark-back 'd,d')"
+expect "D again switches back to light" "$out" page=adapters flow=none theme=light
+
 [ $fail -eq 0 ] && echo "flows: all passed" || echo "flows: FAILURES"
 exit $fail

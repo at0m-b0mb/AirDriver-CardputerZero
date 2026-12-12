@@ -298,3 +298,82 @@ class WhatTheDemoSaysItWouldRun(unittest.TestCase):
         self.assertEqual(cli._first_command(script), "apt-get purge -y iw")
         self.assertEqual(cli._first_command("depmod -a"), "depmod -a")
         self.assertEqual(cli._first_command(""), "")
+
+
+@unittest.skipUnless(DEMO, "demo flows only exist where there is no sysfs")
+class TheStuckPortOverTheBridge(unittest.TestCase):
+    ENV = dict(os.environ, AIRDRIVER_CZ_DEMO_STUCK="1")
+
+    def test_the_snapshot_says_stuck_and_offers_the_bluetooth_half(self):
+        _rc, (s,), _ = bridge("snapshot", "--no-internet", env=self.ENV)
+        self.assertGreater(s["device"]["usb_fault"], 0)
+        (a,) = s["adapters"]
+        self.assertEqual(a["usb_id"], "0e8d:7961")
+        self.assertEqual(a["assessment"]["verdict"], "stuck")
+        self.assertTrue(a["assessment"]["can_bt_off"])
+        self.assertFalse(a["assessment"]["can_install"])
+
+    def test_without_the_fault_nothing_says_stuck(self):
+        _rc, (s,), _ = bridge("snapshot", "--no-internet")
+        self.assertEqual(s["device"]["usb_fault"], 0)
+        self.assertFalse(any(a["assessment"]["verdict"] == "stuck" for a in s["adapters"]))
+        self.assertFalse(any(a["assessment"]["can_bt_off"] for a in s["adapters"]))
+
+    def test_the_plan_is_reviewed_and_the_run_needs_what_was_reviewed(self):
+        _rc, (p,), _ = bridge("plan", "btoff", "0e8d:7961", env=self.ENV)
+        self.assertTrue(p["runnable"], p)
+        self.assertTrue(p["needs_reboot"])
+        self.assertEqual(p["method"], "bt_off")
+        rc, lines, _ = bridge("run", "btoff", "0e8d:7961", "--expect", p["digest"], env=self.ENV)
+        self.assertEqual(rc, 0)
+        self.assertTrue(lines[-1]["ok"])
+        self.assertTrue(lines[-1]["needs_reboot"])
+        self.assertIn("restart", lines[-1]["message"])
+        _rc, lines, _ = bridge("run", "btoff", "0e8d:7961", "--expect", "0" * 16, env=self.ENV)
+        self.assertFalse(lines[-1]["ok"])
+
+    def test_an_adapter_without_a_bluetooth_half_has_nothing_to_run(self):
+        _rc, (p,), _ = bridge("plan", "btoff", "0cf3:9271")
+        self.assertFalse(p["runnable"])
+
+    def test_the_target_must_be_a_vid_pid_that_is_plugged_in(self):
+        for bad in ("mt7921u", "0e8d:7961; id", "../../etc"):
+            _rc, lines, _ = bridge("plan", "btoff", bad, env=self.ENV)
+            self.assertEqual(lines[-1]["t"], "error", bad)
+        _rc, lines, _ = bridge("plan", "btoff", "0bda:8812", env=self.ENV)   # not plugged in
+        self.assertEqual(lines[-1]["t"], "error")
+
+
+@unittest.skipUnless(DEMO, "demo flows only exist where there is no sysfs")
+class RestartOverTheBridge(unittest.TestCase):
+    def test_the_plan_is_reviewed_and_the_run_needs_what_was_reviewed(self):
+        _rc, (p,), _ = bridge("plan", "restart")
+        self.assertTrue(p["runnable"], p)
+        self.assertEqual(p["method"], "restart")
+        self.assertFalse(p["needs_reboot"])
+        self.assertEqual([s["cmd"] for s in p["steps"]], ["systemctl reboot"])
+        _rc, lines, _ = bridge("run", "restart", "--expect", "0" * 16)
+        self.assertFalse(lines[-1]["ok"])
+        self.assertEqual(lines[-1]["code"], "plan_changed")
+        rc, lines, _ = bridge("run", "restart", "--expect", p["digest"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(lines[-1]["ok"])
+        self.assertIn("restarting", lines[-1]["message"])
+        self.assertTrue(all(l["s"].startswith("[demo]") for l in lines if l["t"] == "log"))
+
+    def test_a_restart_takes_no_picture_of_the_system(self):
+        sys.path.insert(0, os.path.dirname(HERE))
+        from airdriver_cz import cli
+        self.assertIn("restart", cli.UNLEDGERED)
+        self.assertIn("restore", cli.UNLEDGERED)
+        self.assertNotIn("btoff", cli.UNLEDGERED)
+        self.assertNotIn("install", cli.UNLEDGERED)
+
+    def test_stuck_with_the_half_already_off_offers_nothing_but_the_restart(self):
+        env = dict(os.environ, AIRDRIVER_CZ_DEMO_STUCK="btoff")
+        _rc, (s,), _ = bridge("snapshot", "--no-internet", env=env)
+        (a,) = s["adapters"]
+        self.assertEqual(a["assessment"]["verdict"], "stuck")
+        self.assertFalse(a["assessment"]["can_bt_off"])
+        self.assertFalse(a["assessment"]["can_install"])
+        self.assertIn("restart", a["assessment"]["detail"])

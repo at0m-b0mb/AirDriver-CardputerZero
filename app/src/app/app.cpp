@@ -17,8 +17,9 @@
 //   AIRDRIVER_CZ_BRIDGE  path to the bridge's run.py
 //   AIRDRIVER_CZ_ASK_PASSWORD=1  show the password step even in the simulator
 // The bridge's demo also reads AIRDRIVER_CZ_DEMO_PORT=off|empty (the USB-A port
-// off, or on with nothing in it) and AIRDRIVER_CZ_DEMO_FAILING=1 (drivers that
-// loaded and gave up); tools/capture.sh uses both.
+// off, or on with nothing in it), AIRDRIVER_CZ_DEMO_FAILING=1 (drivers that
+// loaded and gave up) and AIRDRIVER_CZ_DEMO_STUCK=1 (a Wi-Fi and Bluetooth
+// adapter on a stuck USB port); tools/capture.sh uses all three.
 #include "app.h"
 
 #include "asset_manager.h"

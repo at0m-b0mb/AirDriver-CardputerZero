@@ -54,3 +54,29 @@ class UsbAPort(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToolsAreFoundWhereTheyAre(unittest.TestCase):
+    """iw is in /usr/sbin: on root's PATH, often not on a user's. Found on the
+    device: the tool was installed, and a look as the user called it missing."""
+
+    def test_a_tool_on_the_path_is_found(self):
+        self.assertTrue(D._which("sh"))
+
+    def test_a_tool_only_in_sbin_is_found_without_sbin_on_the_path(self):
+        d = tempfile.mkdtemp()
+        tool = os.path.join(d, "airdriver-test-tool")
+        with open(tool, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        os.chmod(tool, 0o755)
+        old_path, old_sbin = os.environ.get("PATH", ""), D._SBIN
+        try:
+            os.environ["PATH"] = "/nonexistent"
+            self.assertIsNone(D._which("airdriver-test-tool"))
+            D._SBIN = (d,)
+            self.assertEqual(D._which("airdriver-test-tool"), tool)
+        finally:
+            os.environ["PATH"], D._SBIN = old_path, old_sbin
+
+    def test_a_tool_that_is_nowhere_is_missing(self):
+        self.assertIsNone(D._which("airdriver-no-such-tool"))

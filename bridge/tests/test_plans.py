@@ -348,3 +348,102 @@ class Undo(unittest.TestCase):
         rc, _out, ran = self._purge({"dkms": "bc"})
         self.assertEqual(rc, 0)
         self.assertEqual(ran, ["purge -y bc dkms iw"])
+
+
+class BluetoothHalfOff(unittest.TestCase):
+    """One adapter model's Bluetooth interfaces are left unused; nothing else."""
+
+    def plan(self, **kw):
+        base = dict(bt_ifaces=3, already=False, stuck=True)
+        base.update(kw)
+        return plans.bt_off_plan(adapter("0e8d:7961", None), "0e8d:7961", "MediaTek MT7921AU",
+                                 board(), **base)
+
+    def test_it_writes_one_rule_and_reloads(self):
+        g = self.plan()
+        self.assertTrue(g.runnable, g.refusals)
+        self.assertEqual(g.plan.method, "bt_off")
+        writes = [s for s in g.plan.steps if s.kind == "write"]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0].path, "/etc/udev/rules.d/60-airdriver-cz-bluetooth-off-0e8d-7961.rules")
+        self.assertTrue(writes[0].privileged)
+        cmds = [s.shell for s in g.plan.steps if s.kind == "cmd"]
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("udevadm control --reload", cmds[0])
+        self.assertTrue(cmds[0].startswith("if command -v udevadm"))    # no udev: nothing to tell
+
+    def test_the_rule_names_only_this_adapters_bluetooth_interfaces(self):
+        rule = [ln for ln in plans.bt_rule("0e8d:7961", "MediaTek MT7921AU").splitlines()
+                if ln and not ln.startswith("#")]
+        self.assertEqual(len(rule), 1)
+        r = rule[0]
+        for part in ('ATTRS{idVendor}=="0e8d"', 'ATTRS{idProduct}=="7961"',
+                     'ATTR{bInterfaceClass}=="e0"', 'ATTR{bInterfaceSubClass}=="01"',
+                     'ATTR{bInterfaceProtocol}=="01"', 'ENV{DEVTYPE}=="usb_interface"',
+                     'ATTR{authorized}="0"'):
+            self.assertIn(part, r)
+        self.assertNotIn("ff", r)                 # never the vendor-class (Wi-Fi) interface
+        self.assertNotIn("blacklist", plans.bt_rule("0e8d:7961"))   # btusb stays for other devices
+
+    def test_the_rule_sorts_before_the_one_that_loads_drivers(self):
+        name = os.path.basename(plans.bt_rule_path("0E8D:7961"))
+        self.assertLess(name, "80-drivers.rules")
+        self.assertEqual(name, name.lower())
+
+    def test_a_title_cannot_write_a_second_rule(self):
+        text = plans.bt_rule("0e8d:7961", 'x"\nACTION=="add", RUN+="/bin/sh"\n$(id) `id`')
+        lines = [ln for ln in text.splitlines() if ln and not ln.startswith("#")]
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("RUN", lines[0])
+        for bad in ('"', "$", "`", "="):
+            self.assertNotIn(bad, text.splitlines()[0])
+
+    def test_only_a_vid_pid_makes_a_rule(self):
+        for bad in ("", "0e8d", "0e8d:7961:1", "0e8d:79 1", '0e8d:79"1', "../x:7961"):
+            with self.assertRaises(ValueError):
+                plans.bt_rule(bad)
+
+    def test_stuck_asks_for_a_restart_and_not_stuck_for_a_replug(self):
+        self.assertTrue(self.plan(stuck=True).plan.needs_reboot)
+        g = self.plan(stuck=False)
+        self.assertFalse(g.plan.needs_reboot)
+        self.assertTrue(any("plugged in" in w for w in g.plan.warnings))
+
+    def test_with_the_bluetooth_driver_already_loaded_a_replug_is_not_enough(self):
+        g = self.plan(stuck=False, driver_loaded=True)
+        self.assertTrue(g.plan.needs_reboot)
+        self.assertTrue(any("restarts" in w for w in g.plan.warnings))
+        self.assertFalse(any("plug it back in" in w for w in g.plan.warnings))
+
+    def test_nothing_to_do_is_not_runnable(self):
+        self.assertFalse(self.plan(bt_ifaces=0).runnable)
+        self.assertFalse(self.plan(already=True).runnable)
+
+    def test_undo_removes_the_rule_and_tells_udev(self):
+        from airdriver_cz import ledger as L
+        path = plans.bt_rule_path("0e8d:7961")
+        self.assertTrue(L.allowed_file(path))
+        g = plans.restore_plan(L.Ledger(files=[path]), board())
+        self.assertTrue(g.runnable, g.refusals)
+        self.assertIn(f"Delete {path}", [s.title for s in g.plan.steps])
+        self.assertTrue(any("udevadm control --reload" in (s.shell or "") for s in g.plan.steps))
+        text = L.undo_script(L.Ledger(files=[path]), owned=lambda paths: set())
+        self.assertIn(f"rm -f -- {path}", text)
+        self.assertIn("udevadm control --reload", text)
+
+    def test_undo_without_a_rule_does_not_touch_udev(self):
+        from airdriver_cz import ledger as L
+        g = plans.restore_plan(L.Ledger(files=["/etc/modprobe.d/airdriver-blacklist.conf"]), board())
+        self.assertFalse(any("udevadm" in (s.shell or "") for s in g.plan.steps))
+
+
+class Restart(unittest.TestCase):
+    def test_it_is_one_reviewed_step_and_nothing_else(self):
+        g = plans.restart_plan(board())
+        self.assertTrue(g.runnable, g.refusals)
+        self.assertEqual(g.plan.method, "restart")
+        self.assertEqual([s.shell for s in g.plan.steps], ["systemctl reboot"])
+        self.assertTrue(g.plan.steps[0].privileged)
+        self.assertFalse(g.plan.steps[0].optional)
+        self.assertFalse(g.plan.needs_reboot)       # it is the restart; it does not ask for one
+        self.assertEqual(len(g.digest), 16)

@@ -17,7 +17,15 @@ person with taste, in the same family as Quish and the P4wnP1 panel.
   finish. Everything else sits below, a scroll away.
 - **Enter does the obvious thing.** On an adapter's page it installs, or runs
   the radio test when there is nothing to install. A build is never on Enter:
-  it stays B, after its risks are shown.
+  it stays B, after its risks are shown. When the adapter is not starting and
+  it has a Bluetooth half, Enter is "Bluetooth off", the known fix on this
+  board; on an adapter that works the same step is K.
+- **A restart is offered, never taken.** Where a run needs one, its result
+  shows R; it opens a one-step plan that is read and answered with Y like any
+  other. The restart's own result offers no second one.
+- **A missing tool is installed where it is missed.** The radio test's review
+  and its result offer I, install tools, whenever iw or aircrack-ng is not
+  there; that install ends back on the adapter, where Enter is the test.
 - **Only live keys.** The foot shows the keys that do something on that
   screen, drawn as keycaps, at most five. "Read" with the arrows appears only
   when the page actually scrolls, and on every page that does. While a run is

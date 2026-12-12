@@ -17,13 +17,14 @@ struct Stage {
 };
 
 struct Assessment {
-    std::string verdict;   // working | starting | failing | load | firmware | build | contested | unsupported
+    std::string verdict;   // working | starting | failing | stuck | load | firmware | build | contested | unsupported
     std::string headline;
     std::string detail;
     std::string driver;
     std::string driver_source;
     bool can_install = false;
     bool can_build = false;
+    bool can_bt_off = false;   // turning the adapter's Bluetooth half off is offered
     std::vector<Stage> stages;
     std::vector<std::string> cautions;
 };
@@ -89,6 +90,9 @@ struct Device {
     // Is the USB-A port connected to the CM0? Unset: not a Cardputer Zero or
     // not readable. False: the USB-SW slider is on USB, adapters cannot be seen.
     std::optional<bool> usb_a_on;
+    // Faults the USB host controller has logged since boot. Above zero it may
+    // no longer notice an adapter being plugged in or pulled out.
+    int usb_fault = 0;
     std::vector<std::string> build_risks;
 };
 

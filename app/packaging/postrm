@@ -13,11 +13,16 @@
 set -e
 case "$1" in
     purge)
-        undo=/var/lib/airdriver-cz/undo.sh
+        state=/var/lib/airdriver-cz
+        undo="$state/undo.sh"
         if [ -f "$undo" ] && [ ! -L "$undo" ] && [ "$(stat -c %u "$undo" 2>/dev/null)" = "0" ]; then
             sh "$undo" || true
         fi
-        rm -rf /var/lib/airdriver-cz
+        # The app's own state folder and nothing else: only when it is a
+        # real directory, never through a link somebody put in its place.
+        if [ -d "$state" ] && [ ! -L "$state" ]; then
+            rm -rf "$state"
+        fi
         # The one thing the app saves per user: the light or dark setting.
         for d in /home/*/.config/airdriver-cz /root/.config/airdriver-cz; do
             if [ -d "$d" ] && [ ! -L "$d" ]; then

@@ -212,6 +212,61 @@ def device_modaliases(sysfs_path: str) -> list[str]:
     return aliases
 
 
+_BT_IFACE = re.compile(r"icE0isc01ip01", re.I)
+
+
+def bluetooth_interfaces(sysfs_path: str) -> int:
+    """How many of a USB device's interfaces are Bluetooth (class e0, subclass
+    01, protocol 01): the other half of a Wi-Fi + Bluetooth combo adapter.
+
+    Read from the interfaces' modalias strings, which never wait on the
+    device the way its descriptor files can while a driver is retrying.
+    """
+    if not sysfs_path:
+        return 0
+    base = os.path.basename(sysfs_path)
+    n = 0
+    for parent in (sysfs_path, os.path.dirname(sysfs_path)):
+        try:
+            names = sorted(os.listdir(parent))
+        except OSError:
+            continue
+        found = 0
+        for name in names:
+            if not name.startswith(base + ":"):
+                continue
+            try:
+                alias = open(os.path.join(parent, name, "modalias"), encoding="ascii",
+                             errors="replace").read()
+            except OSError:
+                continue
+            if _BT_IFACE.search(alias):
+                found += 1
+        n = max(n, found)
+    return n
+
+
+def kernel_log() -> Optional[str]:
+    """The kernel log as the user can read it, or None where it is not
+    readable. One read serves every question a snapshot asks of it."""
+    rc, log = _run(["dmesg"], timeout=4)
+    return log if rc == 0 else None
+
+
+# The USB host controller of this board (dwc2) says this when a driver cancels
+# a request it cannot stop. After it has, the controller no longer reports
+# plug changes and, with time, stops passing requests to a device at all; only
+# a restart clears it. Measured on a Cardputer Zero, kernel 6.18.
+_HOST_FAULT = re.compile(r"\bdwc2\b.*Channel can't be halted")
+
+
+def host_faults(log: Optional[str]) -> int:
+    """How often the USB host controller has logged that fault since boot."""
+    if not log:
+        return 0
+    return sum(1 for line in log.splitlines() if _HOST_FAULT.search(line))
+
+
 def _run(cmd: list[str], timeout: int = 8) -> tuple[int, str]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,

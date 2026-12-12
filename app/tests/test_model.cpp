@@ -121,6 +121,23 @@ int main() {
     Snapshot odd = parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{},"added":{"packages":-3,"lasting":"yes"}})");
     CHECK(odd.ok && !odd.added.any());
     CHECK_EQ(odd.added.packages, 0);
+    // The stuck USB port: a count from the bridge, and an offer on the adapter.
+    CHECK_EQ(s.device.usb_fault, 0);
+    CHECK(!ar.assessment.can_bt_off);
+    Snapshot stuck = parse_snapshot(R"({"t":"snapshot","device":{"usb_fault":6},"adapters":[
+        {"usb_id":"0e8d:7961","title":"MediaTek MT7921AU","transport":"usb",
+         "assessment":{"verdict":"stuck","headline":"The USB port needs a restart","can_bt_off":true}}]})");
+    CHECK(stuck.ok);
+    CHECK_EQ(stuck.device.usb_fault, 6);
+    CHECK_EQ(stuck.adapters.size(), size_t(1));
+    CHECK_EQ(stuck.adapters[0].assessment.verdict, std::string("stuck"));
+    CHECK(stuck.adapters[0].assessment.can_bt_off);
+    CHECK(!stuck.adapters[0].assessment.can_install);
+    CHECK_EQ(parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_fault":-3}})").device.usb_fault, 0);
+    CHECK_EQ(parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_fault":"many"}})").device.usb_fault, 0);
+    CHECK(!parse_snapshot(R"({"t":"snapshot","adapters":[{"usb_id":"1:2","assessment":{"can_bt_off":"yes"}}]})")
+               .adapters[0].assessment.can_bt_off);
+
     Snapshot off = parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_a_on":false}})");
     CHECK(off.ok && off.device.usb_a_on.has_value() && !*off.device.usb_a_on);
     CHECK(!parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_a_on":"no"}})").device.usb_a_on.has_value());

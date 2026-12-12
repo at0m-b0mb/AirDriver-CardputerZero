@@ -22,6 +22,11 @@ constexpr int kPad = 8;
 constexpr int kRowHeight = 32;   // two lines with air between rows
 constexpr int kRowsVisible = kContentHeight / kRowHeight;   // 4
 static_assert(kRowsVisible == 4, "adapter list geometry changed");
+// One or two adapters get taller rows that name the readiness chain; two of
+// them and the line under the list fill the page.
+constexpr int kRoomyRows = 2;
+constexpr int kRoomyRowHeight = 56;
+static_assert(kRoomyRows * kRoomyRowHeight + 15 <= kContentHeight, "roomy rows do not fit");
 
 } // namespace view
 

@@ -2,6 +2,56 @@
 
 ## [Unreleased]
 
+- **Roomy rows.** With one or two adapters plugged in, the list gives each a
+  taller row: the name set in the serif, and the readiness chain with its six
+  stations named, so the first page says how far each adapter has got. Three
+  or more keep the compact rows.
+- **Light or dark from the first page.** D switches the theme on the Adapters
+  page as well as on Device, and is shown at the foot.
+- **The injection test keeps its verdict.** Found on the device: with many
+  access points in range aireplay-ng ran past its time limit, was killed, and
+  everything it had printed, "Injection is working!" included, was dropped,
+  so the result read "not tested". Its output is now read as it comes, the
+  test stops at the verdict, and what was printed before a time-out is kept.
+- A review no longer shows the bridge's internal word for the plan
+  ("Method: tools").
+- **Purge is stricter.** Removing the package with purge deletes the app's
+  state folder only when it is a real directory, never through a link put in
+  its place. The test run now also checks the install scripts against the
+  pattern the store's validator refuses.
+- Store listing: categories from the store's list, a share code (AIRD) and
+  the source link.
+
+- **Restart from the app.** When a run says a restart is needed, its result
+  offers R; on an adapter whose USB port is stuck with nothing left to turn
+  off, Enter is the restart. Either opens a plan of one step, reviewed and
+  confirmed with the password like every other: nothing restarts by itself.
+
+- **Install tools from the radio test.** When iw or aircrack-ng is missing,
+  the test's review and its result offer I, which opens the same reviewed
+  tools install the Device page has and comes back to the adapter afterwards.
+  Before, the review only said to go to the Device page, and a test without
+  aircrack-ng left injection untested with no way on from there.
+- **An installed tool is no longer called missing.** iw and the aircrack-ng
+  tools live in `/usr/sbin`, which is on root's PATH and not always on a
+  user's. The bridge looked as the user, so an installed iw could read as
+  missing. It now looks in the sbin directories as well.
+
+- **"USB stuck", and what causes it.** Found on the device with an MT7921AU:
+  the adapter's Bluetooth half fails its first commands on this board, btusb
+  resets the adapter in a loop, and each reset leaves the USB controller
+  (dwc2) unable to stop a request. After that the controller stops noticing
+  plug changes and the Wi-Fi driver times out. That was shown as "Won't
+  start" with advice about power, which was wrong. A driver that cannot get
+  through on a controller that has logged that fault is now "USB stuck", and
+  says that only a restart clears it. While a fault is logged the Adapters
+  page no longer promises that adapters appear by themselves.
+- **Bluetooth off.** For an adapter with a Bluetooth half, the page offers to
+  turn that half off: one udev rule for that adapter model's Bluetooth
+  interfaces, nothing else. Reviewed like every plan, recorded in the ledger,
+  removed by Undo and by a package purge. The ledger now pictures
+  `/etc/udev/rules.d` as well.
+
 - **An adapter whose driver keeps retrying it no longer freezes the list.**
   Found on the device: with an MT7921AU whose driver was timing out on every
   request, the kernel held the USB device locked for minutes. The reader ran

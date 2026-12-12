@@ -208,6 +208,8 @@ std::string run_title(int kind) {
         case 2: return "Radio test";
         case 3: return "Install tools";
         case 4: return "Rebuild drivers";
+        case 6: return "Turn Bluetooth off";
+        case 7: return "Restart";
         default: return "Undo what was added";
     }
 }
@@ -331,7 +333,7 @@ std::string Panel::state_line() const {
     static const char* const pages[] = {"adapters", "lookup", "device"};
     static const char* const flows[] = {"none", "detail", "loading", "review", "password",
                                         "running", "stop-ask", "result"};
-    static const char* const kinds[] = {"install", "build", "radio", "tools", "rebuild", "restore"};
+    static const char* const kinds[] = {"install", "build", "radio", "tools", "rebuild", "restore", "btoff", "restart"};
     std::string s = std::string("page=") + pages[static_cast<int>(page_)] +
                     " flow=" + flows[static_cast<int>(flow_)] +
                     " run=" + kinds[static_cast<int>(run_kind_)] +
@@ -339,7 +341,9 @@ std::string Panel::state_line() const {
                     " digest=" + (plan_.digest.empty() ? "-" : plan_.digest) +
                     " stopping=" + (run_.stopped_by_user ? "1" : "0") +
                     " adapters=" + std::to_string(snap_.adapters.size()) +
-                    " port=" + (!snap_.device.usb_a_on ? "-" : *snap_.device.usb_a_on ? "on" : "off");
+                    " port=" + (!snap_.device.usb_a_on ? "-" : *snap_.device.usb_a_on ? "on" : "off") +
+                    " fault=" + std::to_string(snap_.device.usb_fault) +
+                    " theme=" + (opts_.dark ? "dark" : "light");
     if (flow_ == Flow::Result) {
         s += std::string(" end=") + (!run_.failure.empty() ? "failure" : run_unproven() ? "unproven"
                                      : run_.end.ok ? "ok"
@@ -521,6 +525,8 @@ void Panel::on_query_done(Job& job) {
                         news = "Found " + a.title;
                     } else if (*v != a.assessment.verdict && a.assessment.verdict == "working") {
                         news = a.title + " is working";
+                    } else if (*v != a.assessment.verdict && a.assessment.verdict == "stuck") {
+                        news = "USB port is stuck: restart needed";
                     } else if (*v == "starting" && a.assessment.verdict == "failing") {
                         news = a.title + " did not start";
                     }
@@ -642,6 +648,8 @@ std::vector<std::string> Panel::args_for(RunKind kind) const {
         case RunKind::Tools: return {"tools"};
         case RunKind::Rebuild: return {"rebuild"};
         case RunKind::Restore: return {"restore"};
+        case RunKind::BtOff: return {"btoff", run_target_};
+        case RunKind::Restart: return {"restart"};
     }
     return {};
 }
@@ -661,12 +669,20 @@ std::vector<std::string> Panel::run_args() const {
     return args;
 }
 
-void Panel::begin_plan(RunKind kind) {
+// What the radio test wants and this board does not have: iw to run at all,
+// aircrack-ng for the injection half.
+bool Panel::tools_missing() const {
+    return !snap_.device.iw || !snap_.device.aircrack;
+}
+
+void Panel::begin_plan(RunKind kind, bool for_adapter) {
     run_kind_ = kind;
+    from_adapter_ = (kind == RunKind::Tools || kind == RunKind::Restart) && for_adapter;
     plan_ = core::Plan{};
     plan_args_.clear();
     scroll_y_ = 0;
-    if (kind == RunKind::Install || kind == RunKind::Build || kind == RunKind::Radio) {
+    if (kind == RunKind::Install || kind == RunKind::Build || kind == RunKind::Radio ||
+        kind == RunKind::BtOff) {
         const auto* a = selected();
         if (!a) {
             return;
@@ -688,10 +704,12 @@ void Panel::begin_plan(RunKind kind) {
         };
         if (!snap_.device.iw) {
             plan_.runnable = false;
-            plan_.refusals.push_back("iw is not installed. Install the tools from the Device page first.");
+            plan_.refusals.push_back("iw is not installed, and the test cannot run without it. Press I to install it.");
         }
         if (!snap_.device.aircrack) {
-            plan_.warnings.push_back("aircrack-ng is not installed, so injection will not be tested.");
+            plan_.warnings.push_back(snap_.device.iw
+                                         ? "aircrack-ng is not installed, so injection will not be tested. Press I to install it first."
+                                         : "aircrack-ng is not installed either: I installs both.");
         }
         plan_.warnings.push_back("The onboard " +
                                  (snap_.device.onboard.empty() ? std::string("Wi-Fi") : snap_.device.onboard[0].name) +
@@ -855,7 +873,9 @@ void Panel::on_run_done() {
 
 // Runs started from the Device page go back to it.
 bool Panel::from_device() const {
-    return run_kind_ == RunKind::Tools || run_kind_ == RunKind::Rebuild || run_kind_ == RunKind::Restore;
+    return ((run_kind_ == RunKind::Tools || run_kind_ == RunKind::Restart) && !from_adapter_) ||
+           run_kind_ == RunKind::Rebuild ||
+           run_kind_ == RunKind::Restore;
 }
 
 void Panel::finish_result() {
@@ -961,6 +981,12 @@ bool Panel::key(uint32_t raw, bool long_pressed, bool repeat) {
         case Flow::Result:
             if (k == kEnter || k == kEsc) {
                 finish_result();
+            } else if (letter == 'i' && run_kind_ == RunKind::Radio && tools_missing() && selected()) {
+                // The test ran short of a tool: install it from here.
+                begin_plan(RunKind::Tools, true);
+            } else if (letter == 'r' && restart_due()) {
+                // The run asked for a restart: offer it, reviewed like any plan.
+                begin_plan(RunKind::Restart, !from_device());
             } else if (k == kUp || k == kDown) {
                 scroll(k == kDown ? 24 : -24);
             }
@@ -976,6 +1002,8 @@ bool Panel::key(uint32_t raw, bool long_pressed, bool repeat) {
                 if (shown) {
                     confirm_run();
                 }
+            } else if (letter == 'i' && run_kind_ == RunKind::Radio && tools_missing()) {
+                begin_plan(RunKind::Tools, true);
             } else if (letter == 'n' || k == kEsc) {
                 flow_ = from_device() ? Flow::None : Flow::Detail;
                 mark_dirty();
@@ -1002,8 +1030,14 @@ bool Panel::key(uint32_t raw, bool long_pressed, bool repeat) {
                 open_page(Page::Lookup);
             } else if (k == kEnter && a && a->assessment.can_install) {
                 begin_plan(RunKind::Install);
+            } else if (k == kEnter && a && bt_off_first(*a)) {
+                begin_plan(RunKind::BtOff);
+            } else if (k == kEnter && a && restart_first(*a)) {
+                begin_plan(RunKind::Restart, true);
             } else if (k == kEnter && a && !a->iface_name.empty()) {
                 begin_plan(RunKind::Radio);
+            } else if (letter == 'k' && a && a->assessment.can_bt_off) {
+                begin_plan(RunKind::BtOff);
             } else if (letter == 'i' && a && a->assessment.can_install) {
                 begin_plan(RunKind::Install);
             } else if (letter == 'b' && a && a->assessment.can_build) {
@@ -1052,6 +1086,9 @@ bool Panel::key(uint32_t raw, bool long_pressed, bool repeat) {
         } else if (letter == 'r') {
             request_snapshot(true);
             toast("Reading again...", 1200);
+        } else if (letter == 'd') {
+            // Light or dark from the first page too, not only from Device.
+            set_dark(!opts_.dark);
         }
         return true;
     }
@@ -1261,6 +1298,7 @@ void Panel::draw_footer() {
             if (a && a->assessment.can_build) hints.push_back({"B", "build"});
             if (a && !a->iface_name.empty() && std::string(primary ? primary : "") != "test radio")
                 hints.push_back({"T", "test radio"});
+            if (a && a->assessment.can_bt_off && !bt_off_first(*a)) hints.push_back({"K", "Bluetooth off"});
             if (scrolls() && hints.size() < 3) hints.push_back({arrows, "read"});
             hints.push_back({"Esc", "back"});
             break;
@@ -1269,6 +1307,9 @@ void Panel::draw_footer() {
         case Flow::Review:
             if (plan_.runnable) hints = {{"Y", "run it"}, {"N", "cancel"}};
             else hints = {{"Esc", "back"}};
+            if (run_kind_ == RunKind::Radio && tools_missing()) {
+                hints.insert(hints.begin() + (plan_.runnable ? 1 : 0), {"I", "install tools"});
+            }
             if (scrolls()) hints.push_back({arrows, "read"});
             break;
         case Flow::Password:
@@ -1286,6 +1327,8 @@ void Panel::draw_footer() {
         case Flow::StopAsk: hints = {{"Y", "stop"}, {"N", "keep going"}}; break;
         case Flow::Result:
             hints = {{"Enter", "done"}};
+            if (run_kind_ == RunKind::Radio && tools_missing() && a) hints.push_back({"I", "install tools"});
+            if (restart_due()) hints.push_back({"R", "restart"});
             if (scrolls()) hints.push_back({arrows, "read"});
             break;
         case Flow::None:
@@ -1294,8 +1337,12 @@ void Panel::draw_footer() {
                     if (snap_.adapters.size() > 1) hints.push_back({arrows, "choose"});
                     hints.push_back({"Enter", "open"});
                 }
-                hints.push_back({"R", "refresh"});
-                hints.push_back({"Tab", "next page"});
+                // Five keys do not fit beside "choose". R still reads again;
+                // the line above the foot already says the list keeps itself
+                // up to date, so it is the one that gives way.
+                if (snap_.adapters.size() <= 1) hints.push_back({"R", "refresh"});
+                hints.push_back({"D", opts_.dark ? "light" : "dark"});
+                hints.push_back({"Tab", "next"});
             } else if (page_ == Page::Lookup) {
                 hints = {{"Enter", "look up"}};
                 if (!lookup_text_.empty()) hints.push_back({"Esc", "clear"});
@@ -1326,6 +1373,25 @@ void Panel::draw_footer() {
     }
 }
 
+// The adapter is not starting and its Bluetooth half is the known reason on
+// this board: turning that off is the next step, ahead of anything else.
+bool Panel::bt_off_first(const core::Adapter& a) const {
+    return a.assessment.can_bt_off &&
+           (a.assessment.verdict == "stuck" || a.assessment.verdict == "failing");
+}
+
+// The USB port is stuck and there is nothing left to turn off: only a restart
+// helps, so that is the next step.
+bool Panel::restart_first(const core::Adapter& a) const {
+    return a.assessment.verdict == "stuck" && !a.assessment.can_bt_off;
+}
+
+// The run on screen finished and said a restart is needed to complete it.
+bool Panel::restart_due() const {
+    return flow_ == Flow::Result && run_.failure.empty() && run_.end.ok && run_.end.needs_reboot &&
+           run_kind_ != RunKind::Restart;
+}
+
 // What Enter does on an adapter's page: the one obvious next step, never a
 // build (that stays an explicit B, after its risks are shown).
 const char* Panel::detail_primary() const {
@@ -1335,6 +1401,12 @@ const char* Panel::detail_primary() const {
     }
     if (a->assessment.can_install) {
         return "install";
+    }
+    if (bt_off_first(*a)) {
+        return "Bluetooth off";
+    }
+    if (restart_first(*a)) {
+        return "restart";
     }
     if (!a->iface_name.empty()) {
         return "test radio";
@@ -1444,6 +1516,14 @@ void Panel::draw_adapters(lv_obj_t* area) {
         std::string sub = "Plug one into USB-A or the left USB-C: it shows up here.";
         lv_obj_t* s = text(col, sub, fonts_.small, c_.text2);
         lv_obj_set_style_text_align(s, LV_TEXT_ALIGN_CENTER, 0);
+        if (snap_.device.usb_fault > 0) {
+            // "It shows up here" may not hold: the controller logged a fault,
+            // and after one it can stop noticing plug-ins until a restart.
+            lv_obj_t* f = text(col, "The USB controller logged a fault. If a plugged-in\nadapter does not show up, restart the Cardputer.",
+                               fonts_.small, c_.warn);
+            lv_obj_set_style_text_align(f, LV_TEXT_ALIGN_CENTER, 0);
+            return;
+        }
         if (!snap_.device.onboard.empty()) {
             const auto& o = snap_.device.onboard[0];
             lv_obj_t* n = text(col, "The board's own " + o.driver + " Wi-Fi is never touched.", fonts_.tiny,
@@ -1458,7 +1538,70 @@ void Panel::draw_adapters(lv_obj_t* area) {
     if (n > view::kRowsVisible) {
         first = std::clamp(cursor_ - view::kRowsVisible / 2, 0, n - view::kRowsVisible);
     }
-    for (int r = 0; r < view::kRowsVisible && first + r < n; ++r) {
+    // One or two adapters is the usual case, and two thin rows over an empty
+    // page waste it. They get the room: the name set as an identity, and the
+    // readiness chain with its six stations named, so the list itself says
+    // how far each adapter has got.
+    const bool roomy = n <= view::kRoomyRows;
+    for (int i = 0; roomy && i < n; ++i) {
+        const auto& a = snap_.adapters[static_cast<size_t>(i)];
+        const auto& as = a.assessment;
+        const bool on = i == cursor_;
+        const int y = i * view::kRoomyRowHeight;
+        const int row_w = view::kScreenWidth - 10;
+        const int row_h = view::kRoomyRowHeight - 5;
+        lv_obj_t* row = bare(area);
+        lv_obj_set_pos(row, 4, y + 3);
+        lv_obj_set_size(row, row_w, row_h);
+        if (on) {
+            lv_obj_set_style_bg_color(row, c_.card, 0);
+            lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(row, 6, 0);
+            lv_obj_set_style_border_color(row, c_.border, 0);
+            lv_obj_set_style_border_width(row, opts_.dark ? 1 : 0, 0);
+            lv_obj_t* bar = rect(row, 0, 8, 3, row_h - 16, c_.shine);
+            lv_obj_set_style_radius(bar, 1, 0);
+        } else if (i + 1 < n && i + 1 != cursor_) {
+            rect(area, 13, y + view::kRoomyRowHeight, view::kScreenWidth - 26, 1, c_.border);
+        }
+        const Tone tone = core::text::verdict_tone(as.verdict);
+        lv_obj_t* v = chip(row, core::text::verdict_word(as.verdict), fonts_.strong, tone_color(c_, tone),
+                           tone_tint(c_, tone));
+        lv_obj_align(v, LV_ALIGN_TOP_RIGHT, -7, 5);
+        lv_obj_update_layout(v);
+        line(row, a.title, fonts_.serif, c_.text, 11, 2, row_w - 11 - lv_obj_get_width(v) - 16);
+
+        std::string meta = a.usb_id;
+        const std::string drv = !a.iface_driver.empty() ? a.iface_driver : as.driver;
+        if (!drv.empty()) meta += "  " + drv;
+        if (!a.iface_name.empty()) meta += "  " + a.iface_name;
+        line(row, meta, fonts_.mono, c_.text2, 11, 21, row_w - 22);
+
+        // The chain, named: mark and word for each station, spread across
+        // the row. A proven station reads in ink, a failed one in red, the
+        // rest stand back.
+        const int mark = 7;
+        std::vector<lv_obj_t*> words;
+        int total = 0;
+        for (size_t s = 0; s < 6 && s < as.stages.size(); ++s) {
+            const std::string& st = as.stages[s].state;
+            lv_obj_t* w = text(row, as.stages[s].label, fonts_.tiny,
+                               st == "proven" ? c_.text : st == "no" ? c_.bad : c_.text2);
+            lv_obj_update_layout(w);
+            total += mark + 3 + lv_obj_get_width(w);
+            words.push_back(w);
+        }
+        const int room = row_w - 11 - 8;
+        const int gaps = std::max<int>(1, static_cast<int>(words.size()) - 1);
+        const int gap = std::clamp((room - total) / gaps, 2, 12);
+        int x = 11;
+        for (size_t s = 0; s < words.size(); ++s) {
+            stage_mark(row, c_, as.stages[s].state, x, 38, mark, true);
+            lv_obj_set_pos(words[s], x + mark + 3, 35);
+            x += mark + 3 + lv_obj_get_width(words[s]) + gap;
+        }
+    }
+    for (int r = 0; !roomy && r < view::kRowsVisible && first + r < n; ++r) {
         const int i = first + r;
         const auto& a = snap_.adapters[static_cast<size_t>(i)];
         const int y = r * view::kRowHeight;
@@ -1527,6 +1670,15 @@ void Panel::draw_adapters(lv_obj_t* area) {
         // Room under the last row: say that the list keeps itself up to date.
         // The dot breathes while the port is watched.
         const int y = view::kContentHeight - 15;
+        if (snap_.device.usb_fault > 0) {
+            // The controller has logged a fault: the watch may be blind, so
+            // do not promise that adapters appear by themselves.
+            lv_obj_t* still = rect(area, 12, y + 4, 5, 5, c_.warn);
+            lv_obj_set_style_radius(still, LV_RADIUS_CIRCLE, 0);
+            lv_obj_t* w = text(area, "USB fault logged: restart if a plug-in is not seen", fonts_.tiny, c_.warn);
+            lv_obj_set_pos(w, 22, y);
+            return;
+        }
         lv_obj_t* dot = rect(area, 12, y + 4, 5, 5, c_.shine);
         lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
         lv_anim_t breathe;
@@ -1732,7 +1884,7 @@ void Panel::draw_review(lv_obj_t* col) {
             para(k, r, fonts_.small, c_.text);
         }
         if (plan_.needs_reboot) {
-            para(k, "A reboot is needed afterwards.", fonts_.small, c_.text);
+            para(k, "A restart is needed afterwards; the result offers one.", fonts_.small, c_.text);
         }
     }
     for (const auto& w : plan_.warnings) {
@@ -1742,9 +1894,6 @@ void Panel::draw_review(lv_obj_t* col) {
         para(col, "A step may take up to " + std::to_string(plan_.step_timeout_min) +
                       " minutes on this board before it is stopped.",
              fonts_.small, c_.text2);
-    }
-    if (!plan_.method.empty()) {
-        para(col, "Method: " + plan_.method, fonts_.mono, c_.text2);
     }
 }
 
@@ -1889,7 +2038,8 @@ void Panel::draw_result(lv_obj_t* col) {
         row("Monitor mode", e.monitor ? "proven" : "not working", e.monitor ? c_.good : c_.bad);
         std::string inj = e.injection == "working" ? "proven" :
                           e.injection == "no_ap" ? "not tested: no access point answered" :
-                          e.injection == "failed" ? "failed" : "not tested";
+                          e.injection == "failed" ? "failed" :
+                          !snap_.device.aircrack ? "not tested: aircrack-ng is not installed" : "not tested";
         row("Injection", inj, e.injection == "working" ? c_.good : e.injection == "failed" ? c_.bad : c_.text);
     }
     if (!e.verdict.empty()) {
@@ -1914,7 +2064,8 @@ void Panel::draw_result(lv_obj_t* col) {
         para(col, e.headline, fonts_.small, c_.text);
     }
     if (e.needs_reboot) {
-        para(col, "Reboot to finish.", fonts_.strong, c_.warn);
+        para(col, restart_due() ? "Restart to finish: press R." : "A restart is needed to finish.", fonts_.strong,
+             c_.warn);
     }
     for (const auto& n : e.notes) {
         para(col, n, fonts_.small, c_.text2);

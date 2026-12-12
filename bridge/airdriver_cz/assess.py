@@ -61,18 +61,29 @@ class AdapterFacts:
     driver_bound: bool = False      # ...and is bound to this device right now
     probe_error: Optional[int] = None   # the kernel's last probe error, if readable
     stalled: int = 0                # failures the bound driver logged in the last 45 s
+    # A combo adapter's other half, and the board's USB host controller.
+    # Measured on a Cardputer Zero with an MT7921AU: the Bluetooth half fails
+    # its first commands, btusb resets the adapter in a loop, each reset
+    # leaves the controller unable to stop a request, and from then on it
+    # reports no plug changes and the Wi-Fi driver's requests time out. With
+    # btusb kept off that half from a clean boot, the same adapter works.
+    bt_ifaces: int = 0              # Bluetooth interfaces on the same USB device
+    bt_off: bool = False            # AirDriver's rule keeping btusb off them exists
+    bt_risk: bool = False           # this board's controller is the kind it happens on
+    usb_fault: int = 0              # controller faults logged since boot
 
 
 @dataclass
 class Assessment:
-    verdict: str          # working | starting | failing | load | firmware | build |
-                          # contested | unsupported
+    verdict: str          # working | starting | failing | stuck | load | firmware |
+                          # build | contested | unsupported
     headline: str         # short, for the adapter list
     detail: str           # one or two sentences, for the detail view
     driver: str = ""      # the module that is bound, or would be
     driver_source: str = "none"   # bound | in-kernel | out-of-tree | none
     can_install: bool = False
     can_build: bool = False
+    can_bt_off: bool = False      # turning its Bluetooth half off is offered
     stages: list = field(default_factory=list)
     cautions: list = field(default_factory=list)
 
@@ -118,6 +129,24 @@ def probe_reason(err: Optional[int]) -> str:
     return f"it did not start, error {err}"
 
 
+def _stuck(f: AdapterFacts, kdrv: str) -> Assessment:
+    """The driver is not getting through and the USB controller has logged
+    the fault that explains it: nothing a driver can do until a restart."""
+    times = "once" if f.usb_fault == 1 else f"{f.usb_fault} times"
+    text = (f"The Cardputer's USB controller has reported a fault {times} since it "
+            f"started, and {kdrv}'s requests to this adapter are no longer getting "
+            "through. Nothing on this port will start until the Cardputer restarts.")
+    if f.bt_ifaces and not f.bt_off:
+        text += (" What sets it off is this adapter's Bluetooth half: turn that "
+                 "off first, then restart.")
+    elif f.bt_off:
+        text += " Its Bluetooth half is already off: restart the Cardputer."
+    else:
+        text += " Restart it, then plug the adapter in again."
+    return Assessment("stuck", "The USB port needs a restart", text, driver=kdrv,
+                      driver_source="in-kernel")
+
+
 def assess(f: AdapterFacts) -> Assessment:
     chip = f.chipset
     kdrv = kernel_driver(f)
@@ -140,6 +169,10 @@ def assess(f: AdapterFacts) -> Assessment:
                            f"{kdrv} is in this kernel, but none of the firmware it asks "
                            f"for is installed ({', '.join(f.firmware.wanted[:2])}).",
                            driver=kdrv, driver_source="in-kernel", can_install=True)
+        elif f.usb_fault and f.module_loaded and (
+                (f.driver_bound and f.stalled >= 3)
+                or (not f.driver_bound and f.probe_error in _LINK_ERRORS)):
+            a = _stuck(f, kdrv)
         elif f.module_loaded and f.driver_bound and f.stalled >= 3:
             # Bound, no interface, and the driver is logging a failure every
             # few seconds: it is asking a chip that does not answer. The
@@ -194,6 +227,10 @@ def assess(f: AdapterFacts) -> Assessment:
         a.can_build = ((bool(chip.prefer_out_of_tree) and native_known)
                        or (not native_known and a.verdict != "working"))
     a.can_build = a.can_build or a.verdict == "build"
+    # Offered wherever it can still matter: before the trouble (it works now,
+    # and the next plug-in loads btusb again) and after it.
+    a.can_bt_off = bool(f.bt_risk and f.bt_ifaces and not f.bt_off and f.transport == "usb"
+                        and a.verdict not in ("unsupported", "contested"))
 
     a.stages = _stages(f, a)
     a.cautions = _cautions(f, a)
@@ -217,6 +254,7 @@ def _stages(f: AdapterFacts, a: Assessment) -> list[Stage]:
            "load": (CLAIMED, f"{a.driver} in kernel"),
            "starting": (CLAIMED, f"{a.driver} starting"),
            "failing": (NO, f"{a.driver} did not start"),
+           "stuck": (NO, f"{a.driver} cannot reach it"),
            "firmware": (CLAIMED, f"{a.driver}, no firmware"),
            "build": (PENDING, "needs building"),
            "contested": (UNKNOWN, "kernel's choice"),
@@ -253,6 +291,20 @@ def _stages(f: AdapterFacts, a: Assessment) -> list[Stage]:
 def _cautions(f: AdapterFacts, a: Assessment) -> list[str]:
     chip = f.chipset
     out = []
+    if a.can_bt_off and a.verdict in ("failing", "stuck"):
+        out.append("On this board the usual cause is the adapter's Bluetooth half: its "
+                   "driver resets the adapter over and over until the USB port gets "
+                   "stuck. Turning that half off leaves the Wi-Fi alone, and Undo on "
+                   "the Device page puts it back.")
+    elif a.can_bt_off:
+        out.append("This adapter also has a Bluetooth half. On this board its driver "
+                   "can leave the USB port stuck, and then nothing on it starts. "
+                   "K turns that half off; the Wi-Fi is not affected.")
+    if f.bt_off and f.bt_ifaces:
+        out.append("Its Bluetooth half is turned off on this board (AirDriver did that). "
+                   "Undo on the Device page puts it back.")
+    if a.verdict == "stuck":
+        out.append("Until the restart, unplugging and plugging in is not noticed either.")
     if a.verdict == "failing" and (f.probe_error is None or f.probe_error in _LINK_ERRORS):
         out.append("An adapter that goes quiet while its driver starts it is usually "
                    "short of power. Try it through a powered USB hub; if it starts "

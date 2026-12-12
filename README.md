@@ -50,7 +50,28 @@ known, a red mark failed here. The verdicts:
 | Build | only an out-of-tree driver supports it |
 | Check | the vid:pid is shared by several chipsets; the detail says which way to bet |
 | Won't start | the driver is already loaded and the kernel already tried it on this adapter and gave up; the page gives the kernel's reason, and offers no install because one would change nothing |
+| USB stuck | the driver cannot reach the adapter and the board's USB controller has logged the fault that explains it; nothing on the port starts until the Cardputer restarts |
 | No driver | neither this kernel nor the database has one |
+
+**A Wi-Fi and Bluetooth adapter on this board.** Measured with an MT7921AU:
+its Bluetooth half fails its first commands here, the Bluetooth driver (btusb)
+resets the adapter over and over, and each reset leaves the board's USB
+controller unable to stop a request. After a few of those the controller no
+longer notices an adapter being plugged in or pulled out, and the Wi-Fi
+driver's requests time out, which reads as "Won't start". With btusb kept off
+that half from a clean start, the same adapter comes up. So for an adapter
+that has a Bluetooth half the page offers **Bluetooth off** (Enter when the
+adapter is not starting, K otherwise). It writes one udev rule,
+`/etc/udev/rules.d/60-airdriver-cz-bluetooth-off-<vid>-<pid>.rules`, that
+leaves that adapter model's Bluetooth interfaces unused: the Wi-Fi half, the
+board's own Bluetooth and any other Bluetooth device are not touched. The
+rule is in the ledger, so Undo on the Device page removes it. When the port
+is already stuck, or btusb is already loaded, it takes effect at the next
+restart; otherwise at the next plug-in. The result then offers the restart
+(R), which is its own reviewed plan of one step, `systemctl reboot`: the app
+never restarts anything by itself. While the controller has a fault
+logged, the Adapters page says so instead of promising that adapters appear
+by themselves.
 
 **The USB sockets.** The Cardputer Zero has one USB controller and a slider,
 USB-SW, that gives it either to a link to a computer or to the board's hub.
@@ -76,15 +97,18 @@ for the running kernel; the colophon.
 
 | Key | Where | Does |
 |---|---|---|
-| Enter | detail | the next step the page shows: install when a driver can be loaded, otherwise the radio test; never a build |
+| Enter | detail | the next step the page shows: install when a driver can be loaded, Bluetooth off when the adapter is not starting and has a Bluetooth half, restart when the USB port is stuck and nothing else is left to do, otherwise the radio test; never a build |
 | I | detail | install: load the in-kernel driver (plus firmware if missing) |
 | B | detail | build the out-of-tree driver instead, even if the kernel has one |
 | T | detail | radio test: prove monitor mode and injection |
+| I | radio test | install iw and aircrack-ng when either is missing, then back to the adapter |
+| K | detail | Bluetooth off: leave a Wi-Fi and Bluetooth adapter's Bluetooth half unused (see below) |
+| R | result | restart the Cardputer, offered when the run that just finished needs one; reviewed and confirmed like any plan |
 | T | device | install iw and aircrack-ng |
 | R | device | rebuild DKMS drivers for the running kernel |
 | U | device | undo: remove everything AirDriver added to the system (see below) |
 | R | adapters | read the adapters again (the list also updates by itself) |
-| D | device | light / dark |
+| D | adapters, device | light / dark; the choice is kept |
 | Tab | anywhere | next page |
 | F X / Z C | lists | up, down / back, open (as on the other Cardputer apps); hold F or X to keep moving |
 | Esc | | back; hold on a page to exit |
@@ -321,6 +345,9 @@ tried through a powered hub). Everything else is open.
     a real driver build has not been undone on the device.)
 16. Plug an adapter with the app open: it appears without a key, and its verdict
     settles by itself.
+17. A Wi-Fi and Bluetooth adapter (MT7921AU): Bluetooth off from its page, restart,
+    and it comes up as Working with `btusb` not loaded; pulling it and plugging it
+    back in is still noticed; Undo on the Device page removes the rule.
 
 ## Licence
 

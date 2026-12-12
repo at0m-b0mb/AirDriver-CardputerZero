@@ -58,6 +58,9 @@ class Device:
     # it could not be read. False: the USB-SW slider is on USB, so nothing
     # plugged into USB-A can be seen. See usb_a_on().
     usb_a_on: Optional[bool] = None
+    # Times the USB host controller has logged a fault since boot. More than
+    # none means it may no longer notice plug changes; see kmod.host_faults().
+    usb_fault: int = 0
     demo: bool = False
 
     # -- derived judgements ---------------------------------------------------
@@ -181,6 +184,20 @@ def onboard_interfaces(ifaces=None) -> list[Onboard]:
             for i in ifaces if not i.pairable]
 
 
+_SBIN = ("/usr/local/sbin", "/usr/sbin", "/sbin")
+
+
+def _which(name: str) -> Optional[str]:
+    """Where a tool is, for a user as well as for root. iw and the aircrack-ng
+    tools live in /usr/sbin, which is on root's PATH and often not on a
+    user's: a look as the user would call an installed tool missing, and the
+    panel would refuse a test that root can run."""
+    found = shutil.which(name)
+    if found:
+        return found
+    return shutil.which(name, path=os.pathsep.join(_SBIN))
+
+
 def gather(check_internet: bool = True) -> Device:
     d = Device()
     d.arch = platform.machine()
@@ -194,7 +211,7 @@ def gather(check_internet: bool = True) -> Device:
     d.distro = _distro()
     d.headers = (os.path.isdir(f"/lib/modules/{d.kernel}/build")
                  or os.path.isdir(f"/usr/src/linux-headers-{d.kernel}"))
-    which = shutil.which
+    which = _which
     d.build_tools = bool(which("gcc") and which("make"))
     d.dkms = bool(which("dkms"))
     d.git = bool(which("git"))

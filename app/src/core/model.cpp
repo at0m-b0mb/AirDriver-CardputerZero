@@ -115,6 +115,7 @@ Assessment assessment_from(const json& a) {
     out.driver_source = str(a, "driver_source");
     out.can_install = flag(a, "can_install");
     out.can_build = flag(a, "can_build");
+    out.can_bt_off = flag(a, "can_bt_off");
     out.cautions = strs(a, "cautions");
     for (const auto& s : arr(a, "stages")) {
         if (s.is_object()) {
@@ -174,6 +175,7 @@ Snapshot parse_snapshot(const std::string& text) {
     s.device.swap_total_mb = opt_num(d, "swap_total_mb");
     s.device.disk_free_mb = opt_num(d, "disk_free_mb");
     s.device.usb_a_on = opt_flag(d, "usb_a_on");
+    s.device.usb_fault = std::max(0, num(d, "usb_fault"));
     const auto& ad = obj(j, "added");
     s.added.packages = std::max(0, num(ad, "packages"));
     s.added.drivers = std::max(0, num(ad, "drivers"));

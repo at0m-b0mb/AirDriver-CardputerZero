@@ -252,3 +252,55 @@ class ADriverThatKeepsAsking(unittest.TestCase):
         finally:
             kmod._uptime = real
         self.assertGreaterEqual(n, 10)
+
+
+class TheUsbControllerItself(unittest.TestCase):
+    """The board's USB host controller logs one line when it can no longer
+    stop a request; after that it may not notice plug changes at all."""
+
+    LOG = "\n".join([
+        "[  147.201332] usb 1-1.3: reset high-speed USB device number 4 using dwc2",
+        "[  149.812215] dwc2 3f980000.usb: dwc2_hc_halt() Channel can't be halted",
+        "[  149.812301] Bluetooth: hci0: Opcode 0x0c03 failed: -110",
+        "[  155.660114] dwc2 3f980000.usb: dwc2_hc_halt() Channel can't be halted",
+        "[  160.000000] mt7921u 1-1.3:1.3: a channel can be halted, says a driver that is not dwc2",
+    ])
+
+    def test_each_fault_line_is_counted(self):
+        from airdriver_cz import kmod
+        self.assertEqual(kmod.host_faults(self.LOG), 2)
+
+    def test_a_quiet_log_or_no_log_is_no_fault(self):
+        from airdriver_cz import kmod
+        self.assertEqual(kmod.host_faults("[    1.0] usb 1-1: new high-speed USB device"), 0)
+        self.assertEqual(kmod.host_faults(None), 0)
+        self.assertEqual(kmod.host_faults(""), 0)
+
+
+class TheOtherHalfOfAComboAdapter(unittest.TestCase):
+    def tree(self, aliases):
+        import tempfile
+        root = tempfile.mkdtemp()
+        dev = os.path.join(root, "1-1.3")
+        for i, alias in enumerate(aliases):
+            d = os.path.join(dev, f"1-1.3:1.{i}")
+            os.makedirs(d)
+            with open(os.path.join(d, "modalias"), "w") as fh:
+                fh.write(alias + "\n")
+        os.makedirs(dev, exist_ok=True)
+        return dev
+
+    def test_bluetooth_interfaces_are_counted_by_class(self):
+        from airdriver_cz import kmod
+        dev = self.tree(["usb:v0E8Dp7961d0100dcEFdsc02dp01icE0isc01ip01in00",
+                         "usb:v0E8Dp7961d0100dcEFdsc02dp01icE0isc01ip01in01",
+                         "usb:v0E8Dp7961d0100dcEFdsc02dp01icE0isc01ip01in02",
+                         "usb:v0E8Dp7961d0100dcEFdsc02dp01icFFiscFFipFFin03"])
+        self.assertEqual(kmod.bluetooth_interfaces(dev), 3)
+
+    def test_a_plain_wifi_adapter_has_none(self):
+        from airdriver_cz import kmod
+        dev = self.tree(["usb:v0CF3p9271d0108dcFFdscFFdpFFicFFisc00ip00in00"])
+        self.assertEqual(kmod.bluetooth_interfaces(dev), 0)
+        self.assertEqual(kmod.bluetooth_interfaces(""), 0)
+        self.assertEqual(kmod.bluetooth_interfaces("/nowhere/1-1.9"), 0)
