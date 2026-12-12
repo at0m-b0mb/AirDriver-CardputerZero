@@ -213,3 +213,42 @@ class ALookIsQuick(unittest.TestCase):
         self.assertEqual(mods, {"mt7921u", "btusb", "mt_family"})
         self.assertEqual(self.table.claims_for_id("1000:2000")[0].module, "other_1000")
         self.assertEqual(self.table.claims_for_id("ffff:ffff"), [])
+
+
+class ADriverThatKeepsAsking(unittest.TestCase):
+    """Bound, no interface: firmware upload, or a chip that does not answer?"""
+
+    LOG = "\n".join(
+        [f"[ {7000 + 3.2 * i:.6f}] mt7921u 1-1.3:1.3: vendor request req:66 off:{6048 + 4 * i:04x} failed:-110"
+         for i in range(40)]
+        + ["[ 7100.000000] r8152 1-1.1:1.0 eth0: carrier on",
+           "[ 7101.000000] mt7921u 1-1.4:1.3: vendor request req:66 off:0018 failed:-110",
+           "[ 7102.000000] btusb 1-1.3:1.0: something failed: -22"])
+
+    def test_recent_failures_of_this_driver_on_this_device_are_counted(self):
+        from airdriver_cz import kmod
+        n, err = kmod.probe_trouble("/sys/devices/x/1-1.3", "mt7921u", log=self.LOG, now=7128.0)
+        self.assertEqual(err, -110)
+        self.assertEqual(n, 14)          # those from 7083 s on; one every 3.2 s
+
+    def test_old_failures_do_not_count(self):
+        from airdriver_cz import kmod
+        self.assertEqual(kmod.probe_trouble("/sys/devices/x/1-1.3", "mt7921u", log=self.LOG, now=9000.0),
+                         (0, None))
+
+    def test_another_device_or_driver_does_not_count(self):
+        from airdriver_cz import kmod
+        self.assertEqual(kmod.probe_trouble("/sys/devices/x/1-1.4", "mt7921u", log=self.LOG, now=7102.0),
+                         (1, -110))
+        self.assertEqual(kmod.probe_trouble("/sys/devices/x/1-1.3", "mt76x2u", log=self.LOG, now=7102.0),
+                         (0, None))
+
+    def test_without_a_clock_the_logs_last_line_is_now(self):
+        from airdriver_cz import kmod
+        real = kmod._uptime
+        kmod._uptime = lambda: None
+        try:
+            n, _ = kmod.probe_trouble("/sys/devices/x/1-1.3", "mt7921u", log=self.LOG)
+        finally:
+            kmod._uptime = real
+        self.assertGreaterEqual(n, 10)

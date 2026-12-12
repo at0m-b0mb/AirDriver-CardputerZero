@@ -286,6 +286,60 @@ def probe_error(sysfs_path: str, module: str, log: Optional[str] = None) -> Opti
     return found
 
 
+_KLINE = re.compile(r"^\[\s*(?P<t>\d+(?:\.\d+)?)\]\s+(?P<drv>[\w-]+) (?P<dev>[0-9][0-9.:-]*): (?P<msg>.*)$")
+_TROUBLE = re.compile(r"fail|error|timed out|timeout", re.I)
+_ERRNO = re.compile(r"(-\d{1,4})\b")
+
+
+def _uptime() -> Optional[float]:
+    try:
+        with open("/proc/uptime") as fh:
+            return float(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def probe_trouble(sysfs_path: str, module: str, log: Optional[str] = None,
+                  now: Optional[float] = None, window: float = 45.0) -> tuple[int, Optional[int]]:
+    """How often, in the last ``window`` seconds, this driver reported a
+    failure talking to this device, and the error it gave last.
+
+    A driver that is bound to an adapter with no interface yet is either
+    uploading firmware (seconds, silent) or asking a chip that does not answer
+    (minutes, a failure line every few seconds). Only the kernel log tells
+    them apart.
+    """
+    if not sysfs_path or not valid_module(module):
+        return 0, None
+    if log is None:
+        rc, log = _run(["dmesg"], timeout=4)
+        if rc != 0:
+            return 0, None
+    if now is None:
+        now = _uptime()
+    dev = os.path.basename(sysfs_path)
+    want = norm(module)
+    hits: list[tuple[float, Optional[int]]] = []
+    last_t = 0.0
+    for line in log.splitlines():
+        m = _KLINE.match(line)
+        if not m:
+            continue
+        last_t = float(m.group("t"))
+        if norm(m.group("drv")) != want:
+            continue
+        if not (m.group("dev") == dev or m.group("dev").startswith(dev + ":")):
+            continue
+        if not _TROUBLE.search(m.group("msg")):
+            continue
+        e = _ERRNO.findall(m.group("msg"))
+        hits.append((last_t, int(e[-1]) if e else None))
+    if now is None:
+        now = last_t
+    recent = [h for h in hits if h[0] >= now - window]
+    return len(recent), (recent[-1][1] if recent else None)
+
+
 FIRMWARE_ROOTS = ("/lib/firmware", "/usr/lib/firmware")
 _FW_NAME = re.compile(r"^[A-Za-z0-9_./+-]{1,120}$")
 

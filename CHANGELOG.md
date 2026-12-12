@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+- **An adapter whose driver keeps retrying it no longer freezes the list.**
+  Found on the device: with an MT7921AU whose driver was timing out on every
+  request, the kernel held the USB device locked for minutes. The reader ran
+  `lsusb`, which opens every device and waited on that lock; a time limit did
+  not help, because the kernel does not let the waiting process go. The panel
+  sat on "Looking for a Wi-Fi adapter" with the adapter plugged in. Names now
+  come from the `usb.ids` file itself, the device's own strings are read with
+  a bound, and nothing in a look at the bus opens a device.
+- **"Not answering its driver".** A driver that is bound to an adapter and
+  logging a failure every few seconds is shown as that, with the error and
+  the count, instead of "Starting" for the minutes the kernel keeps at it.
+- **A question to the bridge has a time limit** (30 s). One that is stuck is
+  stopped and the page says so, instead of showing a stale page for ever.
+
 Undo, a list that keeps itself up to date, and a look at every screen.
 
 - **Undo (U on the Device page).** Every run now writes down exactly what it

@@ -26,3 +26,8 @@ SOFTWARE.
 Bundled fonts (app/assets/fonts): Inter and JetBrains Mono, each under the
 SIL Open Font License 1.1; the licence texts ship beside them.
 The AirDriver engine (bridge/airdriver) is MIT, Copyright (c) 2026 at0m-b0mb.
+The USB-SW slider animation (app/src/ui/usbsw_frames.c and .h, and its
+generator tools/usbsw_anim/build_frames.py) is the author's own work: the
+author's photos of the device and the author's code, first published in the
+P4wnP1-CardputerZero panel under GPL-3.0. As its sole copyright holder the
+author releases it here under the MIT terms above.

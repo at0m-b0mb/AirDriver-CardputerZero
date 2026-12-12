@@ -60,6 +60,7 @@ class AdapterFacts:
     module_loaded: bool = False     # the in-kernel driver's module is loaded
     driver_bound: bool = False      # ...and is bound to this device right now
     probe_error: Optional[int] = None   # the kernel's last probe error, if readable
+    stalled: int = 0                # failures the bound driver logged in the last 45 s
 
 
 @dataclass
@@ -139,6 +140,16 @@ def assess(f: AdapterFacts) -> Assessment:
                            f"{kdrv} is in this kernel, but none of the firmware it asks "
                            f"for is installed ({', '.join(f.firmware.wanted[:2])}).",
                            driver=kdrv, driver_source="in-kernel", can_install=True)
+        elif f.module_loaded and f.driver_bound and f.stalled >= 3:
+            # Bound, no interface, and the driver is logging a failure every
+            # few seconds: it is asking a chip that does not answer. The
+            # kernel keeps at it for minutes; the answer is already known.
+            a = Assessment("failing", "Not answering its driver",
+                           f"{kdrv} is trying to start this adapter and the adapter "
+                           f"is not answering: {probe_reason(f.probe_error)}, "
+                           f"{f.stalled} times in the last 45 seconds. The kernel "
+                           "keeps trying for some minutes. Installing would change nothing.",
+                           driver=kdrv, driver_source="in-kernel")
         elif f.module_loaded and f.driver_bound:
             # Bound, no interface yet: the driver is still bringing the chip
             # up (firmware upload takes seconds; a failing one takes minutes).

@@ -24,6 +24,8 @@ struct Panel::Job {
     std::vector<std::string> args;
     core::Proc proc;
     std::string out;
+    Clock::time_point started{};
+    bool timed_out = false;
 };
 
 namespace {
@@ -223,6 +225,10 @@ std::string run_title(int kind) {
 constexpr int32_t kSwitchLoop = 3400;   // one full loop, ms
 constexpr int32_t kSwitchHold = 1000;   // red only: still on USB
 constexpr int32_t kSwitchSlide = 420;   // the slider moving right
+// A question to the bridge is answered in seconds. One that is still open
+// after this long is stuck on something outside the app (a kernel lock, a
+// dead disk), and a panel that waits for it shows a stale page for ever.
+constexpr int kQueryLimitSeconds = 30;
 constexpr int kSettlePollSeconds = 5;   // how often to look again while a driver is starting an adapter
 
 // The empty list is not idle: the port is being watched. A ring that swells
@@ -396,6 +402,7 @@ void Panel::query(const std::string& tag, std::vector<std::string> args) {
         on_query_done(*job);
         return;
     }
+    job->started = Clock::now();
     query_ = std::move(job);
 }
 
@@ -417,10 +424,19 @@ void Panel::request_snapshot(bool with_internet) {
 void Panel::poll_jobs() {
     if (query_) {
         Job& j = *query_;
-        const bool more = j.proc.poll([&](const std::string& l) {
+        bool more = j.proc.poll([&](const std::string& l) {
             j.out += l;
             j.out += '\n';
         });
+        const auto waited = Clock::now() - j.started;
+        if (more && !j.timed_out && waited > std::chrono::seconds(kQueryLimitSeconds)) {
+            LOG_WARN("bridge {} did not answer in {} s: stopped", j.tag, kQueryLimitSeconds);
+            j.timed_out = true;
+            j.out.clear();
+            j.proc.kill_hard();
+        } else if (more && j.timed_out && waited > std::chrono::seconds(kQueryLimitSeconds + 3)) {
+            more = false;   // it will not even die: go on without it
+        }
         if (!more) {
             std::unique_ptr<Job> done = std::move(query_);
             on_query_done(*done);
@@ -518,7 +534,8 @@ void Panel::on_query_done(Job& job) {
             }
         } else {
             snap_.ok = false;
-            snap_.error = s.error.empty() ? "The bridge did not answer." : s.error;
+            snap_.error = job.timed_out ? "Reading the adapters took too long and was stopped."
+                          : s.error.empty() ? "The bridge did not answer." : s.error;
         }
         snapshot_loaded_ = true;
         last_snapshot_ = Clock::now();

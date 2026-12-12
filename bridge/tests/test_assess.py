@@ -199,3 +199,21 @@ class TheKernelAlreadyTried(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StillTryingAndGettingNowhere(unittest.TestCase):
+    def _bound(self, **kw):
+        return A.assess(facts("0e8d:7961", "mt7921au", claims=[Claim("mt7921u", True, True)],
+                              module_loaded=True, driver_bound=True, **kw))
+
+    def test_a_bound_driver_that_keeps_failing_is_not_starting(self):
+        a = self._bound(stalled=14, probe_error=-110)
+        self.assertEqual(a.verdict, "failing")
+        self.assertIn("not answering", a.detail)
+        self.assertIn("-110", a.detail)
+        self.assertFalse(a.can_install)
+        self.assertTrue(any("hub" in c.lower() or "power" in c.lower() for c in a.cautions), a.cautions)
+
+    def test_a_quiet_bound_driver_is_starting(self):
+        self.assertEqual(self._bound().verdict, "starting")
+        self.assertEqual(self._bound(stalled=2, probe_error=-110).verdict, "starting")

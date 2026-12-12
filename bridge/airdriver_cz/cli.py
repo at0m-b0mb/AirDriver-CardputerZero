@@ -170,6 +170,8 @@ class World:
                 f.driver_bound = kmod.norm(kdrv) in kmod.bound_drivers(a.sysfs_path)
                 if f.module_loaded and not f.driver_bound:
                     f.probe_error = kmod.probe_error(a.sysfs_path, kdrv)
+                elif f.module_loaded:
+                    f.stalled, f.probe_error = kmod.probe_trouble(a.sysfs_path, kdrv)
         elif self.demo and os.environ.get("AIRDRIVER_CZ_DEMO_FAILING") and A.kernel_driver(f):
             # Simulator only: show an adapter whose driver loaded and gave up.
             f.module_loaded, f.driver_bound, f.probe_error = True, False, -110

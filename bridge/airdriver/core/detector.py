@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
@@ -158,6 +159,57 @@ def _read(path: str) -> str:
             return fh.read().strip()
     except OSError:
         return ""
+
+
+def _read_bounded(path: str, limit: float = 0.3) -> Optional[str]:
+    """Read a sysfs attribute that may wait on the device's lock, for at most
+    ``limit`` seconds. None when it did not answer in time.
+
+    A USB device's string attributes (``product``, ``manufacturer``) take the
+    device lock. A driver that is retrying a silent adapter holds that lock
+    for minutes, and a plain read would wait with it.
+    """
+    box: list[str] = []
+    t = threading.Thread(target=lambda: box.append(_read(path)), daemon=True)
+    t.start()
+    t.join(limit)
+    return box[0] if box else None
+
+
+_USB_IDS_FILES = ("/usr/share/misc/usb.ids", "/var/lib/usbutils/usb.ids",
+                  "/usr/share/hwdata/usb.ids")
+
+
+def _usb_ids_name(vid: str, pid: str, files: Optional[tuple] = None) -> str:
+    """``Vendor Product`` for an id, from the usb.ids database lsusb uses.
+
+    Read from the file rather than by running lsusb: lsusb opens every device
+    on the bus, and opening a device waits for as long as a driver holds it.
+    With one adapter whose driver kept retrying, every look at the bus hung
+    for minutes, and a time limit does not help: the kernel will not let the
+    waiting process go.
+    """
+    for path in (_USB_IDS_FILES if files is None else files):
+        try:
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            vendor = ""
+            for line in fh:
+                if not vendor:
+                    if line[:4].lower() == vid and line[4:5] in (" ", "\t"):
+                        vendor = line[4:].strip()
+                    continue
+                if line.startswith("\t\t") or line.startswith("#") or not line.strip():
+                    continue
+                if not line.startswith("\t"):
+                    break   # the next vendor: this one has no such product
+                if line[1:5].lower() == pid:
+                    return f"{vendor} {line[5:].strip()}".strip()
+            if vendor:
+                return vendor
+    return ""
 
 
 def _hex4(raw: str) -> str:
@@ -292,7 +344,6 @@ def _scan_usb(db: ChipsetDB, sysfs_root: str = SYSFS_ROOT) -> list[Adapter]:
     adapters: list[Adapter] = []
     if not os.path.isdir(base):
         return adapters
-    names = _lsusb_names()
     try:
         entries = sorted(os.listdir(base))
     except OSError:
@@ -307,11 +358,12 @@ def _scan_usb(db: ChipsetDB, sysfs_root: str = SYSFS_ROOT) -> list[Adapter]:
             continue
         usb_id = f"{vid}:{pid}"
         chip = db.match_usb(usb_id)
-        # sysfs strings first, lsusb's nicer name when it has one.
-        product = _read(os.path.join(dev_dir, "product"))
-        vendor = _read(os.path.join(dev_dir, "manufacturer"))
+        # The database's name when it has one, else what the device calls
+        # itself. Neither may wait on the device: see _usb_ids_name.
+        product = _read_bounded(os.path.join(dev_dir, "product"))
+        vendor = _read_bounded(os.path.join(dev_dir, "manufacturer")) if product is not None else None
         sysfs_desc = " ".join(p for p in (vendor, product) if p).strip()
-        desc = names.get(usb_id) or sysfs_desc
+        desc = _usb_ids_name(vid, pid) or sysfs_desc
         looks_wifi = (any(h in desc.lower() for h in _WIFI_HINTS)
                       or any(h in sysfs_desc.lower() for h in _WIFI_HINTS)
                       or _usb_looks_wireless(dev_dir))
