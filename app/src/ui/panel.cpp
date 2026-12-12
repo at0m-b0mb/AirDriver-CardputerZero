@@ -3,6 +3,7 @@
 #include "keys.h"
 #include "logger.h"
 #include "text.h"
+#include "usbsw_frames.h"
 
 #include <algorithm>
 #include <dirent.h>
@@ -29,6 +30,9 @@ namespace {
 constexpr size_t kLogLines = 5;
 constexpr size_t kPasswordMax = 128;
 constexpr int kDrawIntervalMs = 100;
+// A plan has to have been on screen this long before Y runs it. A key aimed
+// at the screen before must not approve a plan nobody has read.
+constexpr int kReviewSettleMs = 350;
 
 lv_obj_t* bare(lv_obj_t* parent) {
     lv_obj_t* o = lv_obj_create(parent);
@@ -84,6 +88,77 @@ lv_color_t tone_color(const Colors& c, Tone t) {
     }
 }
 
+lv_color_t tone_tint(const Colors& c, Tone t) {
+    switch (t) {
+        case Tone::Good: return c.tint_good;
+        case Tone::Caution: return c.tint_warn;
+        case Tone::Bad: return c.tint_bad;
+        case Tone::Accent: return c.tint_brass;
+        default: return c.tint_plain;
+    }
+}
+
+// A quiet rounded surface that stacks its children, full width of a column.
+lv_obj_t* card(lv_obj_t* col, lv_color_t bg, int pad = 7) {
+    lv_obj_t* o = bare(col);
+    lv_obj_set_size(o, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(o, bg, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, 6, 0);
+    lv_obj_set_style_pad_all(o, pad, 0);
+    lv_obj_set_style_pad_row(o, 2, 0);
+    lv_obj_set_flex_flow(o, LV_FLEX_FLOW_COLUMN);
+    return o;
+}
+
+// A section starts with a small spaced capital label in brass: the only
+// structure a long page needs. No boxes around sections.
+lv_obj_t* section(lv_obj_t* col, const std::string& title, const Fonts& f, const Colors& c) {
+    std::string up;
+    for (char ch : title) {
+        up.push_back(ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 32) : ch);
+    }
+    lv_obj_t* l = para(col, up, f.tiny, c.brass);
+    lv_obj_set_style_text_letter_space(l, 1, 0);
+    lv_obj_set_style_margin_top(l, 7, 0);
+    return l;
+}
+
+// A state word on its own tint: the verdict in the list, a root step.
+lv_obj_t* chip(lv_obj_t* parent, const std::string& word, const lv_font_t* font, lv_color_t fg, lv_color_t bg) {
+    lv_obj_t* o = bare(parent);
+    lv_obj_set_size(o, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(o, bg, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, 3, 0);
+    lv_obj_set_style_pad_hor(o, 5, 0);
+    lv_obj_set_style_pad_ver(o, 0, 0);
+    text(o, word, font, fg);
+    return o;
+}
+
+// A key drawn as the key: a face with a hairline edge sitting on a darker
+// base one pixel taller, so it reads as a cap seen from the front, like the
+// Cardputer's own keyboard.
+lv_obj_t* keycap(lv_obj_t* parent, const std::string& k, const lv_font_t* font, const Colors& c) {
+    lv_obj_t* base = bare(parent);
+    lv_obj_set_size(base, LV_SIZE_CONTENT, 14);
+    lv_obj_set_style_bg_color(base, c.border, 0);
+    lv_obj_set_style_bg_opa(base, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(base, 3, 0);
+    lv_obj_t* face = bare(base);
+    lv_obj_set_size(face, LV_SIZE_CONTENT, 13);
+    lv_obj_set_style_bg_color(face, c.button, 0);
+    lv_obj_set_style_bg_opa(face, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(face, c.border, 0);
+    lv_obj_set_style_border_width(face, 1, 0);
+    lv_obj_set_style_radius(face, 3, 0);
+    lv_obj_set_style_pad_hor(face, 4, 0);
+    lv_obj_t* t = text(face, k, font, c.text);
+    lv_obj_align(t, LV_ALIGN_LEFT_MID, 0, 0);
+    return base;
+}
+
 // One stage of the readiness chain as a mark. Filled for proven, hollow for
 // claimed, faint for pending, a filled error mark for no, dashed-looking
 // (border colour) for unknown. Size is the square's side.
@@ -131,6 +206,52 @@ std::string run_title(int kind) {
         case 3: return "Install tools";
         default: return "Rebuild drivers";
     }
+}
+
+// The USB-SW slider, moving: the device's real side edge (frames built from
+// photos of it, usbsw_frames.c) with the white slider going from USB to HUB
+// and the green light coming on when it gets there. The same picture the
+// P4wnP1 panel's welcome tour uses, run the other way, because an adapter
+// needs the opposite position.
+//
+// One animation drives it: a value 0..kSwitchLoop ms, repeating, mapped to
+// hold-left / slide / hold-right, and the image's source set to the frame for
+// that moment (only when it changes). The image is the animation's object, so
+// deleting the page deletes the animation with it.
+constexpr int32_t kSwitchLoop = 3400;   // one full loop, ms
+constexpr int32_t kSwitchHold = 1000;   // red only: still on USB
+constexpr int32_t kSwitchSlide = 420;   // the slider moving right
+
+void switch_anim_cb(void* var, int32_t t) {
+    auto* img = static_cast<lv_obj_t*>(var);
+    int frame = USBSW_FRAME_COUNT - 1;   // arrived: green lit
+    if (t < kSwitchHold) {
+        frame = 0;
+    } else if (t < kSwitchHold + kSwitchSlide) {
+        frame = 1 + ((t - kSwitchHold) * (USBSW_SLIDE_FRAMES - 1)) / kSwitchSlide;
+        frame = std::min(frame, USBSW_SLIDE_FRAMES - 1);
+    }
+    const void* src = &usbsw_frames[frame];
+    if (lv_image_get_src(img) != src) {
+        lv_image_set_src(img, src);
+    }
+}
+
+lv_obj_t* usb_switch(lv_obj_t* parent) {
+    // The frames carry their own alpha (the device is cut out of the photo),
+    // so the page's colour shows around it in light and dark mode alike.
+    lv_obj_t* img = lv_image_create(parent);
+    lv_image_set_src(img, &usbsw_frames[0]);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, img);
+    lv_anim_set_exec_cb(&a, switch_anim_cb);
+    lv_anim_set_values(&a, 0, kSwitchLoop);
+    lv_anim_set_duration(&a, kSwitchLoop);
+    lv_anim_set_path_cb(&a, lv_anim_path_linear);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&a);
+    return img;
 }
 
 std::string usb_signature() {
@@ -198,7 +319,35 @@ void Panel::set_dark(bool dark) {
 }
 
 bool Panel::busy() const {
-    return query_ != nullptr || pending_ != nullptr || want_snapshot_;
+    return query_ != nullptr || !queue_.empty() || want_snapshot_;
+}
+
+// Every step ran, and the adapter the run was for is still not working.
+bool Panel::run_unproven() const {
+    const bool installs = run_kind_ == RunKind::Install || run_kind_ == RunKind::Build;
+    return run_.failure.empty() && run_.end.ok && installs && !run_.end.verdict.empty() &&
+           run_.end.verdict != "working";
+}
+
+std::string Panel::state_line() const {
+    static const char* const pages[] = {"adapters", "lookup", "device"};
+    static const char* const flows[] = {"none", "detail", "loading", "review", "password",
+                                        "running", "stop-ask", "result"};
+    static const char* const kinds[] = {"install", "build", "radio", "tools", "rebuild"};
+    std::string s = std::string("page=") + pages[static_cast<int>(page_)] +
+                    " flow=" + flows[static_cast<int>(flow_)] +
+                    " run=" + kinds[static_cast<int>(run_kind_)] +
+                    " plan=" + (plan_.ok ? plan_.method : "-") +
+                    " digest=" + (plan_.digest.empty() ? "-" : plan_.digest) +
+                    " stopping=" + (run_.stopped_by_user ? "1" : "0") +
+                    " adapters=" + std::to_string(snap_.adapters.size()) +
+                    " port=" + (!snap_.device.usb_a_on ? "-" : *snap_.device.usb_a_on ? "on" : "off");
+    if (flow_ == Flow::Result) {
+        s += std::string(" end=") + (!run_.failure.empty() ? "failure" : run_unproven() ? "unproven"
+                                     : run_.end.ok ? "ok"
+                                     : run_.end.code.empty() ? "not-ok" : run_.end.code);
+    }
+    return s;
 }
 
 void Panel::open_page(Page p) {
@@ -239,7 +388,14 @@ void Panel::query(const std::string& tag, std::vector<std::string> args) {
     job->tag = tag;
     job->args = std::move(args);
     if (query_) {
-        pending_ = std::move(job);   // the latest question wins
+        // One bridge at a time (each is a Python start on one small core), in
+        // the order asked. A newer question of the same kind replaces the
+        // older one still waiting; a question of another kind never does, so
+        // a hotplug re-read cannot throw away the plan someone is waiting for.
+        queue_.erase(std::remove_if(queue_.begin(), queue_.end(),
+                                    [&](const std::unique_ptr<Job>& q) { return q->tag == tag; }),
+                     queue_.end());
+        queue_.push_back(std::move(job));
         return;
     }
     std::string err;
@@ -276,11 +432,13 @@ void Panel::poll_jobs() {
         if (!more) {
             std::unique_ptr<Job> done = std::move(query_);
             on_query_done(*done);
-            if (pending_) {
-                std::unique_ptr<Job> next = std::move(pending_);
-                query(next->tag, next->args);
-            } else if (want_snapshot_) {
+            if (want_snapshot_) {
                 request_snapshot(false);
+            }
+            if (!query_ && !queue_.empty()) {
+                std::unique_ptr<Job> next = std::move(queue_.front());
+                queue_.pop_front();
+                query(next->tag, std::move(next->args));
             }
         }
     }
@@ -352,8 +510,11 @@ void Panel::on_query_done(Job& job) {
         lookup_done_ = true;
         scroll_y_ = 0;
     } else if (job.tag == "plan") {
-        plan_ = core::parse_plan(body);
-        if (flow_ == Flow::Loading) {
+        // Only the answer to the question on screen counts. Install, Esc,
+        // Build in quick succession leaves the install plan's answer arriving
+        // under the Build title; shown, Y would have run a build nobody saw.
+        if (flow_ == Flow::Loading && job.args == plan_args_) {
+            plan_ = core::parse_plan(body);
             flow_ = Flow::Review;
             scroll_y_ = 0;
         }
@@ -420,9 +581,25 @@ std::vector<std::string> Panel::args_for(RunKind kind) const {
     return {};
 }
 
+// What a run executes: the bridge's `run` (or `radio`) with the same target as
+// the plan, and the digest of the plan that was on screen, so the bridge
+// refuses if what it would do now is not what was approved.
+std::vector<std::string> Panel::run_args() const {
+    std::vector<std::string> args{run_kind_ == RunKind::Radio ? "radio" : "run"};
+    for (auto& s : args_for(run_kind_)) {
+        args.push_back(s);
+    }
+    if (run_kind_ != RunKind::Radio && !plan_.digest.empty()) {
+        args.push_back("--expect");
+        args.push_back(plan_.digest);
+    }
+    return args;
+}
+
 void Panel::begin_plan(RunKind kind) {
     run_kind_ = kind;
     plan_ = core::Plan{};
+    plan_args_.clear();
     scroll_y_ = 0;
     if (kind == RunKind::Install || kind == RunKind::Build || kind == RunKind::Radio) {
         const auto* a = selected();
@@ -464,6 +641,7 @@ void Panel::begin_plan(RunKind kind) {
     }
     loading_text_ = "Working out the plan...";
     flow_ = Flow::Loading;
+    plan_args_ = args;
     query("plan", args);
     mark_dirty();
 }
@@ -489,10 +667,7 @@ void Panel::confirm_run() {
     if (!plan_.runnable) {
         return;
     }
-    std::vector<std::string> args{run_kind_ == RunKind::Radio ? "radio" : "run"};
-    for (auto& s : args_for(run_kind_)) {
-        args.push_back(s);
-    }
+    const std::vector<std::string> args = run_args();
     if (snap_.demo && !opts_.force_password) {
         // The simulator's bridge executes nothing, so it needs no root.
         disclosure_ = core::text::shell_line(core::text::user_argv(opts_.python, opts_.bridge, args));
@@ -518,10 +693,7 @@ void Panel::confirm_run() {
 }
 
 void Panel::start_run(std::string* password) {
-    std::vector<std::string> args{run_kind_ == RunKind::Radio ? "radio" : "run"};
-    for (auto& s : args_for(run_kind_)) {
-        args.push_back(s);
-    }
+    const std::vector<std::string> args = run_args();
     std::vector<std::string> argv;
     if (snap_.demo) {
         argv = core::text::user_argv(opts_.python, opts_.bridge, args);
@@ -642,11 +814,22 @@ void Panel::scroll(int dy) {
     draw_scroll_hint();
 }
 
-bool Panel::key(uint32_t raw, bool long_pressed) {
+bool Panel::key(uint32_t raw, bool long_pressed, bool repeat) {
     using namespace core::keys;
     const bool text_context = flow_ == Flow::Password || (flow_ == Flow::None && page_ == Page::Lookup);
     const uint32_t k = nav(raw, text_context ? Context::Text : Context::Navigate);
     const char letter = core::keys::letter(k);
+
+    if (repeat) {
+        // A held key repeats only where repeating is plainly what the hand
+        // wants: moving through a list or a long page, and erasing. Every
+        // command and every answer is one press, one decision.
+        const bool moves = !text_context && (k == kUp || k == kDown);
+        const bool erases = text_context && (k == kBackspace || k == kDel);
+        if (long_pressed || (!moves && !erases)) {
+            return true;
+        }
+    }
 
     if (long_pressed) {
         if (k == kEsc && esc_armed_ && flow_ == Flow::None) {
@@ -672,6 +855,9 @@ bool Panel::key(uint32_t raw, bool long_pressed) {
                 }
             } else if (printable(k) && password_.size() < kPasswordMax) {
                 password_.push_back(static_cast<char>(k));
+            } else if (k == kUp || k == kDown) {
+                scroll(k == kDown ? 24 : -24);   // the Fn arrows; F and X are letters here
+                return true;
             } else {
                 return true;
             }
@@ -679,7 +865,7 @@ bool Panel::key(uint32_t raw, bool long_pressed) {
             return true;
 
         case Flow::Running:
-            if (k == kEsc) {
+            if (k == kEsc && !run_.stopped_by_user) {   // already stopping: nothing left to ask
                 flow_ = Flow::StopAsk;
                 mark_dirty();
             }
@@ -693,6 +879,9 @@ bool Panel::key(uint32_t raw, bool long_pressed) {
                 }
                 flow_ = Flow::Running;
                 run_.log.push_back("Stopping...");
+                if (run_.log.size() > kLogLines) {
+                    run_.log.erase(run_.log.begin());
+                }
             } else if (letter == 'n' || k == kEsc) {
                 flow_ = Flow::Running;
             }
@@ -709,7 +898,14 @@ bool Panel::key(uint32_t raw, bool long_pressed) {
 
         case Flow::Review:
             if (letter == 'y' && plan_.runnable) {
-                confirm_run();
+                // The plan must be what is on screen, and have been there long
+                // enough to be the thing this Y answers.
+                const bool shown = view_key_ == std::to_string(static_cast<int>(page_)) + ":" +
+                                                    std::to_string(static_cast<int>(flow_)) &&
+                                   Clock::now() - view_since_ >= std::chrono::milliseconds(kReviewSettleMs);
+                if (shown) {
+                    confirm_run();
+                }
             } else if (letter == 'n' || k == kEsc) {
                 const bool from_device = run_kind_ == RunKind::Tools || run_kind_ == RunKind::Rebuild;
                 flow_ = from_device ? Flow::None : Flow::Detail;
@@ -735,6 +931,10 @@ bool Panel::key(uint32_t raw, bool long_pressed) {
                 return true;
             } else if (k == kTab) {
                 open_page(Page::Lookup);
+            } else if (k == kEnter && a && a->assessment.can_install) {
+                begin_plan(RunKind::Install);
+            } else if (k == kEnter && a && !a->iface_name.empty()) {
+                begin_plan(RunKind::Radio);
             } else if (letter == 'i' && a && a->assessment.can_install) {
                 begin_plan(RunKind::Install);
             } else if (letter == 'b' && a && a->assessment.can_build) {
@@ -772,6 +972,9 @@ bool Panel::key(uint32_t raw, bool long_pressed) {
     if (page_ == Page::Adapters) {
         const int n = static_cast<int>(snap_.adapters.size());
         if ((k == kUp || k == kDown) && n > 0) {
+            if (repeat && cursor_ == (k == kUp ? 0 : n - 1)) {
+                return true;   // a held key stops at the end; a fresh press wraps
+            }
             cursor_ = (cursor_ + (k == kUp ? n - 1 : 1)) % n;
             selected_id_ = snap_.adapters[static_cast<size_t>(cursor_)].usb_id;
             mark_dirty();
@@ -832,8 +1035,8 @@ lv_obj_t* Panel::scroll_column(lv_obj_t* parent, int y, int h) {
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_left(col, view::kPad, 0);
     lv_obj_set_style_pad_right(col, view::kPad + 4, 0);
-    lv_obj_set_style_pad_top(col, 4, 0);
-    lv_obj_set_style_pad_bottom(col, 6, 0);
+    lv_obj_set_style_pad_top(col, 6, 0);
+    lv_obj_set_style_pad_bottom(col, 8, 0);
     lv_obj_set_style_pad_row(col, 3, 0);
     scroller_ = col;
     return col;
@@ -855,10 +1058,19 @@ void Panel::draw_scroll_hint() {
         return;
     }
     const int32_t y0 = lv_obj_get_y(scroller_);
-    scroll_track_ = rect(content_, view::kScreenWidth - 4, y0 + 2, 2, h - 4, c_.border);
-    const int32_t th = std::max<int32_t>(10, (h - 4) * h / total);
-    const int32_t ty = (h - 4 - th) * top / std::max<int32_t>(1, top + bottom);
-    rect(scroll_track_, 0, ty, 2, th, c_.brass);
+    scroll_track_ = rect(content_, view::kScreenWidth - 4, y0 + 3, 2, h - 6, c_.border);
+    lv_obj_set_style_radius(scroll_track_, 1, 0);
+    const int32_t th = std::max<int32_t>(12, (h - 6) * h / total);
+    const int32_t ty = (h - 6 - th) * top / std::max<int32_t>(1, top + bottom);
+    lv_obj_t* thumb = rect(scroll_track_, 0, ty, 2, th, c_.brass);
+    lv_obj_set_style_radius(thumb, 1, 0);
+}
+
+bool Panel::scrolls() const {
+    if (!scroller_) {
+        return false;
+    }
+    return lv_obj_get_scroll_top(scroller_) > 0 || lv_obj_get_scroll_bottom(scroller_) > 0;
 }
 
 void Panel::rebuild() {
@@ -871,6 +1083,9 @@ void Panel::rebuild() {
         scroll_y_ = lv_obj_get_scroll_y(scroller_);
     } else if (key != view_key_) {
         scroll_y_ = 0;
+    }
+    if (key != view_key_) {
+        view_since_ = last_draw_;
     }
     view_key_ = key;
     scroller_ = nullptr;
@@ -906,7 +1121,6 @@ void Panel::rebuild() {
             }
             break;
     }
-    draw_footer();
 
     if (scroller_) {
         lv_obj_update_layout(scroller_);
@@ -915,37 +1129,31 @@ void Panel::rebuild() {
         }
         draw_scroll_hint();
     }
+    draw_footer();
 }
 
 void Panel::draw_header() {
     rect(header_, 0, view::kHeaderHeight - 1, view::kScreenWidth, 1, c_.border);
-    lv_obj_t* word = text(header_, "AirDriver", fonts_.title, c_.text);
-    lv_obj_set_pos(word, view::kPad, 3);
+    lv_obj_t* word = text(header_, "AirDriver", fonts_.serif, c_.text);
+    lv_obj_set_pos(word, view::kPad, 1);
 
     const char* names[] = {"Adapters", "Lookup", "Device"};
-    int x = 92;
+    int x = 94;
     for (int i = 0; i < 3; ++i) {
         const bool on = static_cast<int>(page_) == i;
         lv_obj_t* t = text(header_, names[i], on ? fonts_.strong : fonts_.small, on ? c_.text : c_.text2);
-        lv_obj_set_pos(t, x, 5);
+        lv_obj_set_pos(t, x, 4);
         lv_obj_update_layout(t);
         const int w = lv_obj_get_width(t);
         if (on) {
-            rect(header_, x, view::kHeaderHeight - 3, w, 2, c_.shine);
+            lv_obj_t* u = rect(header_, x, view::kHeaderHeight - 3, w, 2, c_.shine);
+            lv_obj_set_style_radius(u, 1, 0);
         }
         x += w + 12;
     }
 
     if (snap_.demo) {
-        lv_obj_t* badge = bare(header_);
-        lv_obj_set_style_border_color(badge, c_.brass, 0);
-        lv_obj_set_style_border_width(badge, 1, 0);
-        lv_obj_set_style_radius(badge, 2, 0);
-        lv_obj_set_style_pad_hor(badge, 4, 0);
-        lv_obj_set_style_pad_ver(badge, 0, 0);
-        lv_obj_set_size(badge, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        lv_obj_t* t = text(badge, "DEMO", fonts_.mono, c_.brass);
-        (void)t;
+        lv_obj_t* badge = chip(header_, "DEMO", fonts_.mono, c_.brass, c_.tint_brass);
         lv_obj_align(badge, LV_ALIGN_RIGHT_MID, -view::kPad, -1);
     } else if (busy()) {
         lv_obj_t* t = text(header_, "reading", fonts_.mono, c_.text2);
@@ -956,89 +1164,194 @@ void Panel::draw_header() {
 void Panel::draw_footer() {
     rect(footer_, 0, 0, view::kScreenWidth, 1, c_.border);
     lv_obj_t* row = bare(footer_);
-    lv_obj_set_pos(row, view::kPad, 2);
-    lv_obj_set_size(row, view::kScreenWidth - 2 * view::kPad, view::kFooterHeight - 2);
+    lv_obj_set_pos(row, view::kPad, 1);
+    lv_obj_set_size(row, view::kScreenWidth - 2 * view::kPad, view::kFooterHeight - 1);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(row, 3, 0);
+    lv_obj_set_style_pad_column(row, 4, 0);
 
     if (!toast_.empty()) {
-        text(row, toast_, fonts_.tiny, c_.text);
+        lv_obj_t* dot = bare(row);
+        lv_obj_set_size(dot, 5, 5);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(dot, c_.shine, 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+        text(row, toast_, fonts_.small, c_.text);
         return;
     }
 
+    const char* arrows = "\xE2\x86\x91\xE2\x86\x93";
     std::vector<std::pair<std::string, std::string>> hints;
     const auto* a = selected();
     switch (flow_) {
-        case Flow::Detail:
-            if (a && a->assessment.can_install) hints.push_back({"I", "install"});
+        case Flow::Detail: {
+            const char* primary = detail_primary();
+            if (primary) hints.push_back({"Enter", primary});
             if (a && a->assessment.can_build) hints.push_back({"B", "build"});
-            if (a && !a->iface_name.empty()) hints.push_back({"T", "radio test"});
-            hints.push_back({"\xE2\x86\x91\xE2\x86\x93", "scroll"});
+            if (a && !a->iface_name.empty() && std::string(primary ? primary : "") != "test radio")
+                hints.push_back({"T", "test radio"});
+            if (scrolls() && hints.size() < 3) hints.push_back({arrows, "read"});
             hints.push_back({"Esc", "back"});
             break;
+        }
         case Flow::Loading: hints = {{"Esc", "cancel"}}; break;
         case Flow::Review:
-            if (plan_.runnable) hints = {{"Y", "run"}, {"N", "cancel"}};
+            if (plan_.runnable) hints = {{"Y", "run it"}, {"N", "cancel"}};
             else hints = {{"Esc", "back"}};
-            hints.push_back({"\xE2\x86\x91\xE2\x86\x93", "scroll"});
+            if (scrolls()) hints.push_back({arrows, "read"});
             break;
-        case Flow::Password: hints = {{"Enter", "run"}, {"Esc", "cancel"}}; break;
-        case Flow::Running: hints = {{"Esc", "stop"}}; break;
+        case Flow::Password:
+            hints = {{"Enter", "run"}, {"Esc", "cancel"}};
+            if (scrolls()) hints.push_back({arrows, "read"});
+            break;
+        case Flow::Running:
+            if (run_.stopped_by_user) {
+                // No key does anything now, so none is drawn.
+                text(row, "Stopping: waiting for the step to end", fonts_.tiny, c_.text2);
+                return;
+            }
+            hints = {{"Esc", "stop"}};
+            break;
         case Flow::StopAsk: hints = {{"Y", "stop"}, {"N", "keep going"}}; break;
-        case Flow::Result: hints = {{"Enter", "done"}}; break;
+        case Flow::Result:
+            hints = {{"Enter", "done"}};
+            if (scrolls()) hints.push_back({arrows, "read"});
+            break;
         case Flow::None:
             if (page_ == Page::Adapters) {
                 if (!snap_.adapters.empty()) {
-                    hints = {{"\xE2\x86\x91\xE2\x86\x93", "select"}, {"Enter", "open"}};
+                    if (snap_.adapters.size() > 1) hints.push_back({arrows, "choose"});
+                    hints.push_back({"Enter", "open"});
                 }
                 hints.push_back({"R", "refresh"});
-                hints.push_back({"Tab", "page"});
+                hints.push_back({"Tab", "next page"});
             } else if (page_ == Page::Lookup) {
-                hints = {{"Enter", "look up"}, {"\xE2\x86\x91\xE2\x86\x93", "scroll"}, {"Tab", "page"}};
+                hints = {{"Enter", "look up"}};
+                if (!lookup_text_.empty()) hints.push_back({"Esc", "clear"});
+                if (scrolls()) hints.push_back({arrows, "read"});
+                hints.push_back({"Tab", "next page"});
             } else {
-                hints = {{"T", "tools"}, {"R", "rebuild"}, {"D", opts_.dark ? "light" : "dark"},
-                         {"Tab", "page"}};
+                hints = {{"T", "tools"}, {"R", "rebuild"}, {"D", opts_.dark ? "light" : "dark"}};
+                if (scrolls()) hints.push_back({arrows, "read"});
+                hints.push_back({"Tab", "next"});
             }
             break;
     }
     for (size_t i = 0; i < hints.size(); ++i) {
-        text(row, hints[i].first, fonts_.mono, c_.brass);
+        keycap(row, hints[i].first, fonts_.mono, c_);
         lv_obj_t* l = text(row, hints[i].second, fonts_.tiny, c_.text2);
         if (i + 1 < hints.size()) {
-            lv_obj_set_style_margin_right(l, 7, 0);
+            lv_obj_set_style_margin_right(l, 6, 0);
         }
     }
 }
 
+// What Enter does on an adapter's page: the one obvious next step, never a
+// build (that stays an explicit B, after its risks are shown).
+const char* Panel::detail_primary() const {
+    const auto* a = selected();
+    if (!a) {
+        return nullptr;
+    }
+    if (a->assessment.can_install) {
+        return "install";
+    }
+    if (!a->iface_name.empty()) {
+        return "test radio";
+    }
+    return nullptr;
+}
+
 void Panel::draw_loading(lv_obj_t* area) {
-    lv_obj_t* t = text(area, loading_text_.empty() ? "Reading..." : loading_text_, fonts_.body, c_.text2);
-    lv_obj_center(t);
+    lv_obj_t* col = bare(area);
+    lv_obj_set_size(col, lv_pct(100), lv_pct(100));
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(col, 8, 0);
+    text(col, loading_text_.empty() ? "Reading" : loading_text_, fonts_.serif, c_.text);
+    // Three beads; the lit one steps every third of a second.
+    lv_obj_t* beads = bare(col);
+    lv_obj_set_size(beads, 3 * 6 + 2 * 5, 6);
+    const int lit = static_cast<int>(
+        (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count() / 330) % 3);
+    for (int i = 0; i < 3; ++i) {
+        lv_obj_t* b = rect(beads, i * 11, 0, 6, 6, i == lit ? c_.shine : c_.border);
+        lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+    }
 }
 
 void Panel::draw_adapters(lv_obj_t* area) {
     if (!snapshot_loaded_) {
-        lv_obj_t* t = text(area, "Reading the adapters...", fonts_.body, c_.text2);
-        lv_obj_center(t);
+        loading_text_ = "Reading the adapters";
+        draw_loading(area);
+        loading_text_.clear();
         return;
     }
     if (!snap_.ok) {
         lv_obj_t* col = scroll_column(area, 0, view::kContentHeight);
-        para(col, "The bridge did not answer", fonts_.title, c_.bad);
-        para(col, snap_.error, fonts_.small, c_.text2);
+        lv_obj_t* k = card(col, c_.tint_bad, 8);
+        para(k, "The bridge did not answer", fonts_.serif, c_.bad);
+        para(k, snap_.error, fonts_.small, c_.text);
         para(col, "Press R to try again. The bridge lives in /usr/lib/airdriver-cz.", fonts_.small, c_.text2);
         return;
     }
+    if (snap_.adapters.empty() && snap_.device.usb_a_on.has_value() && !*snap_.device.usb_a_on) {
+        // The USB-A port is not connected to anything: the USB-SW slider on
+        // the side is on USB, so an adapter can be plugged in all day and
+        // never appear. Say so before "plug in an adapter", which would be
+        // advice that cannot work. The instruction is the title, the picture
+        // shows it, and one line under it says how to tell it worked. The
+        // hotplug watch re-reads when the hub appears, so the page changes
+        // by itself the moment the slider arrives.
+        lv_obj_t* col = bare(area);
+        lv_obj_set_size(col, lv_pct(100), lv_pct(100));
+        lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(col, 2, 0);
+        text(col, "USB-A is off: slide USB-SW to HUB", fonts_.serif, c_.text);
+        usb_switch(col);
+        // The lights, drawn as lights: the two that are lit when it worked.
+        lv_obj_t* line = bare(col);
+        lv_obj_set_size(line, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(line, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(line, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(line, 3, 0);
+        for (uint32_t led : {0x2FB55Au, 0xE0352Bu}) {
+            lv_obj_t* dot = bare(line);
+            lv_obj_set_size(dot, 7, 7);
+            lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(dot, lv_color_hex(led), 0);
+        }
+        lv_obj_t* cap = text(line, "Green and red lit: adapters on USB-A show here.", fonts_.small, c_.text2);
+        lv_obj_set_style_margin_left(cap, 3, 0);
+        return;
+    }
     if (snap_.adapters.empty()) {
-        lv_obj_t* col = scroll_column(area, 0, view::kContentHeight);
-        lv_obj_set_style_pad_top(col, 10, 0);
-        para(col, "No adapter plugged in", fonts_.title, c_.text);
-        para(col, "Plug a Wi-Fi adapter into the USB-A port. This list updates by itself.",
-             fonts_.small, c_.text2);
+        lv_obj_t* col = bare(area);
+        lv_obj_set_size(col, lv_pct(100), lv_pct(100));
+        lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(col, 4, 0);
+        lv_obj_set_style_pad_hor(col, 24, 0);
+        // A USB-A socket, drawn: the shell and its tongue.
+        lv_obj_t* port = bare(col);
+        lv_obj_set_size(port, 34, 14);
+        lv_obj_set_style_border_color(port, c_.brass, 0);
+        lv_obj_set_style_border_width(port, 2, 0);
+        lv_obj_set_style_radius(port, 2, 0);
+        lv_obj_set_style_margin_bottom(port, 4, 0);
+        rect(port, 4, 3, 22, 4, c_.shine);
+        lv_obj_t* t = text(col, "Plug in a Wi-Fi adapter", fonts_.serif, c_.text);
+        (void)t;
+        std::string sub = "Use the USB-A port. This list updates by itself.";
+        lv_obj_t* s = text(col, sub, fonts_.small, c_.text2);
+        lv_obj_set_style_text_align(s, LV_TEXT_ALIGN_CENTER, 0);
         if (!snap_.device.onboard.empty()) {
             const auto& o = snap_.device.onboard[0];
-            para(col, "The board's own " + o.name + " (" + o.driver + ") is not listed and is never touched.",
-                 fonts_.small, c_.text2);
+            lv_obj_t* n = text(col, "The board's own " + o.driver + " Wi-Fi is never touched.", fonts_.tiny,
+                               c_.text2);
+            lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
         }
         return;
     }
@@ -1054,44 +1367,95 @@ void Panel::draw_adapters(lv_obj_t* area) {
         const int y = r * view::kRowHeight;
         const bool on = i == cursor_;
         lv_obj_t* row = bare(area);
-        lv_obj_set_pos(row, 0, y);
-        lv_obj_set_size(row, view::kScreenWidth, view::kRowHeight);
+        lv_obj_set_pos(row, 4, y + 2);
+        lv_obj_set_size(row, view::kScreenWidth - 10, view::kRowHeight - 4);
         if (on) {
             lv_obj_set_style_bg_color(row, c_.card, 0);
             lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-            rect(row, 0, 0, 3, view::kRowHeight, c_.shine);
-        }
-        if (!on && r + 1 < view::kRowsVisible && i + 1 < n && i + 1 != cursor_) {
-            rect(row, view::kPad, view::kRowHeight - 1, view::kScreenWidth - 2 * view::kPad, 1, c_.border);
+            lv_obj_set_style_radius(row, 5, 0);
+            lv_obj_set_style_border_color(row, c_.border, 0);
+            lv_obj_set_style_border_width(row, opts_.dark ? 1 : 0, 0);
+            lv_obj_t* bar = rect(row, 0, 7, 3, view::kRowHeight - 18, c_.shine);
+            lv_obj_set_style_radius(bar, 1, 0);
+        } else if (r + 1 < view::kRowsVisible && i + 1 < n && i + 1 != cursor_) {
+            rect(area, 13, y + view::kRowHeight - 1, view::kScreenWidth - 26, 1, c_.border);
         }
         const auto& as = a.assessment;
-        line(row, a.title, on ? fonts_.strong : fonts_.body, c_.text, 10, 1, 222);
-        lv_obj_t* v = text(row, core::text::verdict_word(as.verdict), fonts_.strong,
-                           tone_color(c_, core::text::verdict_tone(as.verdict)));
-        lv_obj_align(v, LV_ALIGN_TOP_RIGHT, -view::kPad, 1);
+        const Tone tone = core::text::verdict_tone(as.verdict);
+        lv_obj_t* v = chip(row, core::text::verdict_word(as.verdict), fonts_.strong, tone_color(c_, tone),
+                           tone_tint(c_, tone));
+        lv_obj_align(v, LV_ALIGN_TOP_RIGHT, -6, 3);
+        lv_obj_update_layout(v);
+        const int chip_w = lv_obj_get_width(v);
+
+        const int name_w = view::kScreenWidth - 10 - 9 - chip_w - 12;
+        line(row, a.title, on ? fonts_.strong : fonts_.body, c_.text, 10, 3, name_w);
 
         std::string meta = a.usb_id;
         const std::string drv = !a.iface_driver.empty() ? a.iface_driver : as.driver;
         if (!drv.empty()) meta += "  " + drv;
         if (!a.iface_name.empty()) meta += "  " + a.iface_name;
-        line(row, meta, fonts_.mono, c_.text2, 10, 14, 230);
+        const int chain_w = 6 * 6 + 5 * 3;
+        line(row, meta, fonts_.mono, c_.text2, 10, 16, view::kScreenWidth - 10 - 10 - chain_w - 16);
 
-        const int mark = 6, gap = 3;
-        const int chain_w = 6 * mark + 5 * gap;
-        int x = view::kScreenWidth - view::kPad - chain_w;
+        // The readiness chain in small: six marks, left to right, the same
+        // marks the icon and the detail page carry. Solid when proven, a ring
+        // when only claimed, a faint dot when not yet known, red when it
+        // failed here.
+        int x = view::kScreenWidth - 10 - 6 - chain_w;
         for (size_t s = 0; s < 6; ++s) {
             const std::string st = s < as.stages.size() ? as.stages[s].state : "unknown";
-            stage_mark(row, c_, st, x, 16, mark, false);
-            x += mark + gap;
+            lv_obj_t* mark = bare(row);
+            lv_obj_set_style_radius(mark, LV_RADIUS_CIRCLE, 0);
+            if (st == "proven" || st == "no") {
+                lv_obj_set_pos(mark, x, 19);
+                lv_obj_set_size(mark, 6, 6);
+                lv_obj_set_style_bg_color(mark, st == "proven" ? c_.shine : c_.bad, 0);
+                lv_obj_set_style_bg_opa(mark, LV_OPA_COVER, 0);
+            } else if (st == "claimed") {
+                lv_obj_set_pos(mark, x, 19);
+                lv_obj_set_size(mark, 6, 6);
+                lv_obj_set_style_border_color(mark, c_.brass, 0);
+                lv_obj_set_style_border_width(mark, 1, 0);
+            } else {
+                lv_obj_set_pos(mark, x + 2, 21);
+                lv_obj_set_size(mark, 2, 2);
+                lv_obj_set_style_bg_color(mark, c_.border, 0);
+                lv_obj_set_style_bg_opa(mark, LV_OPA_COVER, 0);
+            }
+            x += 9;
         }
     }
     if (n > view::kRowsVisible) {
-        // Where the visible rows sit in the list.
-        const int h = view::kContentHeight - 4;
-        const int th = std::max(10, h * view::kRowsVisible / n);
+        const int h = view::kContentHeight - 6;
+        const int th = std::max(12, h * view::kRowsVisible / n);
         const int ty = (h - th) * first / std::max(1, n - view::kRowsVisible);
-        lv_obj_t* track = rect(area, view::kScreenWidth - 3, 2, 2, h, c_.border);
+        lv_obj_t* track = rect(area, view::kScreenWidth - 3, 3, 2, h, c_.border);
         rect(track, 0, ty, 2, th, c_.brass);
+    }
+}
+
+// The six stages on a line, each a station: filled when proven, a ring when
+// only claimed, faint when not yet. The line between two proven stations is
+// drawn solid; everything else is a hairline.
+void Panel::draw_chain(lv_obj_t* col, const core::Assessment& as) {
+    lv_obj_t* chain = bare(col);
+    lv_obj_set_size(chain, lv_pct(100), 30);
+    const int w = view::kScreenWidth - 2 * view::kPad - 4;
+    const int step = w / 6;
+    for (size_t s = 0; s < 6; ++s) {
+        const std::string st = s < as.stages.size() ? as.stages[s].state : "unknown";
+        const std::string lbl = s < as.stages.size() ? as.stages[s].label : "";
+        const int cx = static_cast<int>(s) * step + step / 2;
+        if (s > 0) {
+            const std::string prev = s - 1 < as.stages.size() ? as.stages[s - 1].state : "unknown";
+            const bool both = prev == "proven" && st == "proven";
+            rect(chain, cx - step + 7, both ? 6 : 7, step - 14, both ? 2 : 1, both ? c_.brass : c_.border);
+        }
+        stage_mark(chain, c_, st, cx - 6, 1, 12, true);
+        lv_obj_t* l = text(chain, lbl, fonts_.tiny, st == "proven" || st == "claimed" ? c_.text : c_.text2);
+        lv_obj_update_layout(l);
+        lv_obj_set_pos(l, cx - lv_obj_get_width(l) / 2, 16);
     }
 }
 
@@ -1102,79 +1466,36 @@ void Panel::draw_detail(lv_obj_t* col) {
         return;
     }
     const auto& as = a->assessment;
-    para(col, a->title, fonts_.title, c_.text);
+    para(col, a->title, fonts_.serif, c_.text);
     std::string meta = a->usb_id + "  " + (a->transport.empty() ? "usb" : a->transport);
     if (a->chip) meta += "  " + a->chip->id;
+    if (!a->iface_name.empty()) meta += "  " + a->iface_name;
     para(col, meta, fonts_.mono, c_.text2);
 
-    // The readiness chain: six stages, each proven, claimed, or not yet.
-    lv_obj_t* chain = bare(col);
-    lv_obj_set_size(chain, lv_pct(100), 30);
-    const int w = view::kScreenWidth - 2 * view::kPad - 4;
-    const int step = w / 6;
-    for (size_t s = 0; s < 6; ++s) {
-        const std::string st = s < as.stages.size() ? as.stages[s].state : "unknown";
-        const std::string lbl = s < as.stages.size() ? as.stages[s].label : "";
-        const int cx = static_cast<int>(s) * step + step / 2;
-        if (s > 0) {
-            const std::string prev = as.stages[s - 1].state;
-            const bool both = prev == "proven" && st == "proven";
-            rect(chain, cx - step + 7, 7, step - 14, both ? 2 : 1, both ? c_.brass : c_.border);
-        }
-        stage_mark(chain, c_, st, cx - 6, 1, 12, true);
-        lv_obj_t* l = text(chain, lbl, fonts_.tiny, st == "proven" || st == "claimed" ? c_.text : c_.text2);
-        lv_obj_update_layout(l);
-        lv_obj_set_pos(l, cx - lv_obj_get_width(l) / 2, 16);
+    // The answer, first and alone: the verdict, one sentence, the next key.
+    const Tone tone = core::text::verdict_tone(as.verdict);
+    lv_obj_t* k = card(col, tone_tint(c_, tone), 7);
+    lv_obj_set_style_margin_top(k, 3, 0);
+    lv_obj_t* top = bare(k);
+    lv_obj_set_size(top, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_t* vw = text(top, core::text::verdict_word(as.verdict), fonts_.serif_lg, tone_color(c_, tone));
+    lv_obj_set_pos(vw, 0, 0);
+    if (const char* primary = detail_primary()) {
+        lv_obj_t* hint = bare(top);
+        lv_obj_set_size(hint, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(hint, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(hint, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(hint, 4, 0);
+        keycap(hint, "Enter", fonts_.mono, c_);
+        text(hint, primary, fonts_.small, c_.text);
+        lv_obj_align(hint, LV_ALIGN_RIGHT_MID, 0, 0);
     }
-
-    lv_obj_t* verdict = para(col, std::string(core::text::verdict_word(as.verdict)), fonts_.strong,
-                             tone_color(c_, core::text::verdict_tone(as.verdict)));
-    lv_obj_set_style_margin_top(verdict, 2, 0);
-    para(col, as.headline, fonts_.body, c_.text);
+    para(k, as.headline, fonts_.body, c_.text);
     if (!as.detail.empty()) {
-        para(col, as.detail, fonts_.small, c_.text2);
+        para(k, as.detail, fonts_.small, c_.text2);
     }
     for (const auto& caution : as.cautions) {
         para(col, caution, fonts_.small, c_.warn);
-    }
-
-    lv_obj_t* h = para(col, "Stages", fonts_.strong, c_.text);
-    lv_obj_set_style_margin_top(h, 4, 0);
-    for (const auto& s : as.stages) {
-        para(col, s.label + " - " + state_word(s.state) + (s.detail.empty() ? "" : ": " + s.detail),
-             fonts_.tiny, c_.text2);
-    }
-
-    if (a->chip) {
-        const auto& c = *a->chip;
-        lv_obj_t* hc = para(col, "Chipset", fonts_.strong, c_.text);
-        lv_obj_set_style_margin_top(hc, 4, 0);
-        para(col, c.name.rfind(c.vendor, 0) == 0 ? c.name : c.vendor + " " + c.name, fonts_.small, c_.text);
-        std::string bits = c.wifi;
-        if (!c.band.empty()) bits += (bits.empty() ? "" : ", ") + c.band;
-        if (!bits.empty()) para(col, bits, fonts_.small, c_.text2);
-        std::string caps = std::string("Monitor mode: ") + (c.monitor_mode ? "claimed" : "no") +
-                           ". Injection: " +
-                           (c.injection ? (*c.injection ? "claimed" : "no") : "unknown");
-        if (!c.injection_quality.empty()) caps += " (" + c.injection_quality + ")";
-        para(col, caps + ".", fonts_.small, c_.text2);
-    } else if (!a->contested_note.empty()) {
-        para(col, a->contested_note, fonts_.small, c_.warn);
-    }
-
-    if (!a->kernel_claims.empty()) {
-        std::string k;
-        for (const auto& kc : a->kernel_claims) {
-            if (!k.empty()) k += ", ";
-            k += kc.module + (kc.exact ? "" : " (by class)");
-        }
-        lv_obj_t* hk = para(col, "In-kernel drivers that claim it", fonts_.strong, c_.text);
-        lv_obj_set_style_margin_top(hk, 4, 0);
-        para(col, k, fonts_.mono, c_.text);
-        para(col, snap_.kernel_source == "modules.alias"
-                      ? "From this kernel's modules.alias."
-                      : "From the reference table for " + snap_.kernel_table + ".",
-             fonts_.tiny, c_.text2);
     }
     if (a->firmware_state == "missing" || a->firmware_state == "partial") {
         std::string m;
@@ -1182,42 +1503,111 @@ void Panel::draw_detail(lv_obj_t* col) {
             if (!m.empty()) m += ", ";
             m += f;
         }
-        para(col, "Missing firmware: " + m, fonts_.mono, c_.warn);
+        section(col, "Missing firmware", fonts_, c_);
+        para(col, m, fonts_.mono, c_.warn);
+    }
+
+    section(col, "Readiness", fonts_, c_);
+    draw_chain(col, as);
+    for (const auto& s : as.stages) {
+        lv_obj_t* r = bare(col);
+        lv_obj_set_size(r, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_t* kl = text(r, s.label, fonts_.small, c_.text);
+        lv_obj_set_pos(kl, 0, 0);
+        const lv_color_t sc = s.state == "proven" ? c_.good : s.state == "no" ? c_.bad
+                              : s.state == "claimed" ? c_.brass : c_.text2;
+        lv_obj_t* sl = text(r, state_word(s.state), fonts_.small, sc);
+        lv_obj_set_pos(sl, 66, 0);
+        if (!s.detail.empty()) {
+            lv_obj_t* dl = text(r, s.detail, fonts_.tiny, c_.text2);
+            lv_obj_set_pos(dl, 120, 1);
+            lv_obj_set_width(dl, view::kScreenWidth - 2 * view::kPad - 4 - 120);
+            lv_label_set_long_mode(dl, LV_LABEL_LONG_MODE_WRAP);
+        }
+    }
+
+    if (a->chip) {
+        const auto& c = *a->chip;
+        section(col, "Chipset", fonts_, c_);
+        para(col, c.name.rfind(c.vendor, 0) == 0 ? c.name : c.vendor + " " + c.name, fonts_.body, c_.text);
+        std::string bits = c.wifi;
+        if (!c.band.empty()) bits += (bits.empty() ? "" : ", ") + c.band;
+        if (!bits.empty()) para(col, bits, fonts_.small, c_.text2);
+        std::string caps = std::string("Monitor mode ") + (c.monitor_mode ? "claimed" : "no") +
+                           ", injection " + (c.injection ? (*c.injection ? "claimed" : "no") : "unknown");
+        if (!c.injection_quality.empty()) caps += " (" + c.injection_quality + ")";
+        para(col, caps + ". Claimed means AirDriver's database says so; a radio test proves it.", fonts_.small,
+             c_.text2);
+    } else if (!a->contested_note.empty()) {
+        section(col, "Chipset", fonts_, c_);
+        para(col, a->contested_note, fonts_.small, c_.warn);
+    }
+
+    if (!a->kernel_claims.empty()) {
+        std::string kc_list;
+        for (const auto& kc : a->kernel_claims) {
+            if (!kc_list.empty()) kc_list += ", ";
+            kc_list += kc.module + (kc.exact ? "" : " (by class)");
+        }
+        section(col, "Drivers in this kernel", fonts_, c_);
+        para(col, kc_list, fonts_.mono, c_.text);
+        para(col, snap_.kernel_source == "modules.alias"
+                      ? "From this kernel's modules.alias."
+                      : "From the reference table for " + snap_.kernel_table + ".",
+             fonts_.tiny, c_.text2);
     }
 }
 
 void Panel::draw_review(lv_obj_t* col) {
-    para(col, run_title(static_cast<int>(run_kind_)), fonts_.title, c_.text);
+    para(col, run_title(static_cast<int>(run_kind_)), fonts_.serif, c_.text);
     if (!plan_.ok) {
-        para(col, plan_.error.empty() ? "No plan came back." : plan_.error, fonts_.body, c_.bad);
+        lv_obj_t* k = card(col, c_.tint_bad);
+        para(k, plan_.error.empty() ? "No plan came back." : plan_.error, fonts_.body, c_.bad);
         return;
     }
     if (!plan_.summary.empty()) {
         para(col, plan_.summary, fonts_.body, c_.text);
     }
-    if (!plan_.method.empty()) {
-        para(col, "Method: " + plan_.method, fonts_.mono, c_.text2);
+    if (!plan_.refusals.empty()) {
+        lv_obj_t* k = card(col, c_.tint_bad);
+        para(k, "This will not run", fonts_.strong, c_.bad);
+        for (const auto& r : plan_.refusals) {
+            para(k, r, fonts_.small, c_.text);
+        }
     }
-    for (const auto& r : plan_.refusals) {
-        para(col, "Refused: " + r, fonts_.small, c_.bad);
-    }
+
+    section(col, plan_.steps.size() == 1 ? "One step" : std::to_string(plan_.steps.size()) + " steps", fonts_, c_);
     int i = 1;
     for (const auto& s : plan_.steps) {
         lv_obj_t* row = bare(col);
         lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
-        lv_obj_t* n = text(row, std::to_string(i++), fonts_.mono, c_.brass);
-        lv_obj_set_pos(n, 0, 1);
+        lv_obj_t* dot = bare(row);
+        lv_obj_set_size(dot, 15, 15);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_color(dot, c_.brass, 0);
+        lv_obj_set_style_border_width(dot, 1, 0);
+        lv_obj_t* num = text(dot, std::to_string(i++), fonts_.mono, c_.brass);
+        lv_obj_center(num);
+        const int right = s.privileged ? 36 : 0;
         lv_obj_t* t = text(row, s.title + (s.optional ? " (optional)" : ""), fonts_.small, c_.text);
-        lv_obj_set_pos(t, 14, 0);
-        lv_obj_set_width(t, view::kScreenWidth - 2 * view::kPad - 4 - 14 - 28);
+        lv_obj_set_pos(t, 21, 1);
+        lv_obj_set_width(t, view::kScreenWidth - 2 * view::kPad - 4 - 21 - right);
         lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_WRAP);
         if (s.privileged) {
-            lv_obj_t* root = text(row, "root", fonts_.mono, c_.text2);
+            lv_obj_t* root = chip(row, "root", fonts_.mono, c_.text2, c_.tint_plain);
             lv_obj_align(root, LV_ALIGN_TOP_RIGHT, 0, 1);
         }
     }
-    for (const auto& r : plan_.risks) {
-        para(col, r, fonts_.small, c_.warn);
+    if (!plan_.risks.empty() || plan_.needs_reboot) {
+        lv_obj_t* k = card(col, c_.tint_warn);
+        lv_obj_set_style_margin_top(k, 4, 0);
+        para(k, "Before you run it", fonts_.strong, c_.warn);
+        for (const auto& r : plan_.risks) {
+            para(k, r, fonts_.small, c_.text);
+        }
+        if (plan_.needs_reboot) {
+            para(k, "A reboot is needed afterwards.", fonts_.small, c_.text);
+        }
     }
     for (const auto& w : plan_.warnings) {
         para(col, w, fonts_.small, c_.text2);
@@ -1227,83 +1617,95 @@ void Panel::draw_review(lv_obj_t* col) {
                       " minutes on this board before it is stopped.",
              fonts_.small, c_.text2);
     }
-    if (plan_.needs_reboot) {
-        para(col, "A reboot is needed afterwards.", fonts_.small, c_.warn);
+    if (!plan_.method.empty()) {
+        para(col, "Method: " + plan_.method, fonts_.mono, c_.text2);
     }
 }
 
 void Panel::draw_password(lv_obj_t* area) {
     lv_obj_t* col = scroll_column(area, 0, view::kContentHeight);
-    para(col, "Password for sudo", fonts_.title, c_.text);
-    para(col, "This runs as root, exactly as shown:", fonts_.small, c_.text2);
-    para(col, disclosure_, fonts_.mono, c_.text);
+    lv_obj_set_style_pad_top(col, 5, 0);
+    lv_obj_set_style_pad_bottom(col, 2, 0);
+    // The command, the field and the sentence about the password have to fit
+    // without scrolling: on this screen the letters F and X are text, so only
+    // the Fn arrows can move it, and nobody should need them to see the field.
+    para(col, "Password for sudo", fonts_.serif, c_.text);
+    lv_obj_t* k = card(col, c_.tint_plain, 5);
+    para(k, disclosure_, fonts_.mono, c_.text);
 
     lv_obj_t* field = bare(col);
-    lv_obj_set_size(field, lv_pct(100), 22);
+    lv_obj_set_size(field, lv_pct(100), 24);
     lv_obj_set_style_bg_color(field, c_.card, 0);
     lv_obj_set_style_bg_opa(field, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(field, c_.brass, 0);
     lv_obj_set_style_border_width(field, 1, 0);
-    lv_obj_set_style_radius(field, 2, 0);
+    lv_obj_set_style_radius(field, 5, 0);
     lv_obj_set_style_margin_top(field, 2, 0);
     std::string dots;
     for (size_t i = 0; i < std::min<size_t>(password_.size(), 28); ++i) {
         dots += "\xE2\x97\x8F";   // filled circle, in the mono face
     }
     lv_obj_t* d = text(field, dots, fonts_.mono_md, c_.text);
-    lv_obj_align(d, LV_ALIGN_LEFT_MID, 6, 0);
+    lv_obj_align(d, LV_ALIGN_LEFT_MID, 7, 0);
     lv_obj_update_layout(d);
-    rect(field, 6 + lv_obj_get_width(d) + 1, 5, 1, 12, c_.brass);   // caret
+    rect(field, 7 + (password_.empty() ? 0 : lv_obj_get_width(d) + 1), 6, 1, 12, c_.brass);   // caret
 
-    para(col, "It goes to sudo on standard input and is wiped from memory straight after.",
-         fonts_.tiny, c_.text2);
     if (snap_.demo) {
-        para(col, "Simulator: this is the device's command. Nothing runs as root here.", fonts_.tiny,
-             c_.brass);
+        para(col, "Simulator: the device's command. Nothing runs as root.", fonts_.tiny, c_.brass);
+    } else {
+        para(col, "Runs as root, exactly as shown. The password is not kept.", fonts_.tiny, c_.text2);
     }
 }
 
 void Panel::draw_running(lv_obj_t* area) {
     const long secs = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - run_.began).count();
-    std::string head = run_.steps > 0 && run_.step > 0
-                           ? "Step " + std::to_string(run_.step) + " of " + std::to_string(run_.steps)
-                           : "Starting";
-    lv_obj_t* h = text(area, head, fonts_.mono, c_.text2);
-    lv_obj_set_pos(h, view::kPad, 4);
+    std::string head = run_.stopped_by_user ? "STOPPING"
+                       : run_.steps > 0 && run_.step > 0
+                           ? "STEP " + std::to_string(run_.step) + " OF " + std::to_string(run_.steps)
+                           : "STARTING";
+    lv_obj_t* h = text(area, head, fonts_.tiny, run_.stopped_by_user ? c_.warn : c_.brass);
+    lv_obj_set_style_text_letter_space(h, 1, 0);
+    lv_obj_set_pos(h, view::kPad, 5);
     lv_obj_t* e = text(area, core::text::elapsed(secs), fonts_.mono, c_.text2);
     lv_obj_align(e, LV_ALIGN_TOP_RIGHT, -view::kPad, 4);
     line(area, run_.title.empty() ? run_title(static_cast<int>(run_kind_)) : run_.title, fonts_.title,
-         c_.text, view::kPad, 17, view::kScreenWidth - 2 * view::kPad);
+         c_.text, view::kPad, 19, view::kScreenWidth - 2 * view::kPad);
 
+    // One segment per step: done in brass, the current one in shine.
     const int bw = view::kScreenWidth - 2 * view::kPad;
-    lv_obj_t* track = rect(area, view::kPad, 37, bw, 4, c_.button);
-    lv_obj_set_style_radius(track, 2, 0);
-    if (run_.steps > 0) {
-        const int done = std::max(0, run_.step - 1);
-        const int fw = bw * done / run_.steps + (run_.step > 0 ? bw / (run_.steps * 3) : 0);
-        lv_obj_t* fill = rect(track, 0, 0, std::min(bw, std::max(2, fw)), 4, c_.shine);
-        lv_obj_set_style_radius(fill, 2, 0);
+    const int n = std::max(1, run_.steps);
+    const int gap = n > 12 ? 1 : 3;
+    const int seg = std::max(2, (bw - gap * (n - 1)) / n);
+    for (int i = 0; i < n; ++i) {
+        const int step_no = i + 1;
+        lv_color_t col = run_.steps == 0 ? c_.button
+                         : step_no < run_.step ? c_.brass
+                         : step_no == run_.step ? c_.shine : c_.button;
+        lv_obj_t* s = rect(area, view::kPad + i * (seg + gap), 39, i == n - 1 ? bw - i * (seg + gap) : seg, 4, col);
+        lv_obj_set_style_radius(s, 2, 0);
     }
 
-    lv_obj_t* logbox = rect(area, view::kPad, 47, bw, view::kContentHeight - 51, c_.card);
-    lv_obj_set_style_radius(logbox, 2, 0);
+    lv_obj_t* logbox = rect(area, view::kPad, 50, bw, view::kContentHeight - 55, c_.card);
+    lv_obj_set_style_radius(logbox, 5, 0);
+    lv_obj_set_style_border_color(logbox, c_.border, 0);
+    lv_obj_set_style_border_width(logbox, 1, 0);
     const int lh = lv_font_get_line_height(fonts_.mono) + 1;
-    int y = 3;
+    int y = 4;
     for (const auto& l : run_.log) {
-        line(logbox, l, fonts_.mono, c_.text2, 5, y, bw - 10);
+        line(logbox, l, fonts_.mono, c_.text2, 6, y, bw - 12);
         y += lh;
     }
     if (run_.log.empty()) {
-        line(logbox, "Waiting for output...", fonts_.mono, c_.text2, 5, y, bw - 10);
+        line(logbox, "Waiting for output...", fonts_.mono, c_.text2, 6, y, bw - 12);
     }
 }
 
 void Panel::draw_stop_ask(lv_obj_t* area) {
     lv_obj_t* col = scroll_column(area, 0, view::kContentHeight);
-    lv_obj_set_style_pad_top(col, 10, 0);
-    para(col, "Stop this run?", fonts_.title, c_.text);
-    para(col, "The bridge stops the current step and reports back.", fonts_.small, c_.text2);
-    para(col, "If it was installing a package, run 'sudo dpkg --configure -a' before the next install.",
+    lv_obj_t* k = card(col, c_.tint_warn, 8);
+    para(k, "Stop this run?", fonts_.serif, c_.text);
+    para(k, "The bridge stops the current step and reports back.", fonts_.small, c_.text);
+    para(k, "If it was installing a package, run 'sudo dpkg --configure -a' before the next install.",
          fonts_.small, c_.warn);
     para(col, "The run keeps going while this question is up.", fonts_.tiny, c_.text2);
 }
@@ -1312,89 +1714,125 @@ void Panel::draw_result(lv_obj_t* col) {
     const auto& e = run_.end;
     const bool ok = run_.failure.empty() && e.ok;
     const bool stopped = e.code == "stopped" || run_.stopped_by_user;
-    std::string head = ok ? "Done" : stopped ? "Stopped" : e.refused ? "Refused" : "Did not finish";
-    para(col, head, fonts_.title, ok ? c_.good : stopped ? c_.warn : c_.bad);
+    // The steps finishing is not the adapter working. After an install or a
+    // build the bridge looks at the adapter again, and that verdict is the
+    // authority: "Done" in green over an adapter with no interface is a lie.
+    const bool unproven = run_unproven();
+    std::string head = unproven ? "Not working yet" : ok ? "Done" : stopped ? "Stopped"
+                       : e.refused ? "Refused" : "Did not finish";
+    const Tone tone = unproven ? Tone::Caution : ok ? Tone::Good : stopped ? Tone::Caution : Tone::Bad;
+
+    lv_obj_t* k = card(col, tone_tint(c_, tone), 8);
+    para(k, head, fonts_.serif_lg, tone_color(c_, tone));
 
     if (!run_.failure.empty()) {
-        para(col, run_.failure, fonts_.body, c_.text);
+        para(k, run_.failure, fonts_.body, c_.text);
         if (run_.failure.find("sudo") != std::string::npos) {
-            para(col, "Nothing was changed.", fonts_.small, c_.text2);
+            para(k, "Nothing was changed.", fonts_.small, c_.text2);
         }
         return;
     }
-    if (e.code == "needs_root") {
-        para(col, "The bridge did not run as root, so it changed nothing.", fonts_.body, c_.text);
+    if (unproven) {
+        para(k, e.verdict == "gone" ? "Every step ran, but the adapter is no longer on the USB port."
+                                    : "Every step ran, but the adapter still has no interface.",
+             fonts_.body, c_.text);
+    } else if (e.code == "needs_root") {
+        para(k, "The bridge did not run as root, so it changed nothing.", fonts_.body, c_.text);
     } else if (!e.text.empty()) {
-        para(col, e.text, fonts_.body, c_.text);
+        para(k, e.text, fonts_.body, c_.text);
+    } else if (ok && e.verdict.empty() && run_kind_ != RunKind::Radio) {
+        para(k, !plan_.summary.empty() ? plan_.summary : run_title(static_cast<int>(run_kind_)), fonts_.body,
+             c_.text);
+        if (run_.steps > 0) {
+            para(k, "All " + std::to_string(run_.steps) + " steps finished.", fonts_.small, c_.text2);
+        }
     }
 
+    auto row = [&](const std::string& key, const std::string& val, lv_color_t vc) {
+        lv_obj_t* r = bare(col);
+        lv_obj_set_size(r, lv_pct(100), LV_SIZE_CONTENT);
+        text(r, key, fonts_.small, c_.text2);
+        lv_obj_t* vl = text(r, val, fonts_.small, vc);
+        lv_obj_set_pos(vl, 84, 0);
+        lv_obj_set_width(vl, view::kScreenWidth - 2 * view::kPad - 4 - 84);
+        lv_label_set_long_mode(vl, LV_LABEL_LONG_MODE_WRAP);
+    };
     if (run_kind_ == RunKind::Radio && e.code.empty()) {
-        para(col, std::string("Monitor mode: ") + (e.monitor ? "proven" : "not working"), fonts_.body,
-             e.monitor ? c_.good : c_.bad);
+        section(col, "What the radio did", fonts_, c_);
+        row("Monitor mode", e.monitor ? "proven" : "not working", e.monitor ? c_.good : c_.bad);
         std::string inj = e.injection == "working" ? "proven" :
-                          e.injection == "no_ap" ? "not tested (no access point answered)" :
+                          e.injection == "no_ap" ? "not tested: no access point answered" :
                           e.injection == "failed" ? "failed" : "not tested";
-        para(col, "Injection: " + inj, fonts_.body, e.injection == "working" ? c_.good : c_.text);
+        row("Injection", inj, e.injection == "working" ? c_.good : e.injection == "failed" ? c_.bad : c_.text);
     }
     if (!e.verdict.empty()) {
-        std::string v = e.verdict == "gone" ? "The adapter is gone" :
-                        std::string("Verdict now: ") + core::text::verdict_word(e.verdict);
-        para(col, v, fonts_.strong, tone_color(c_, core::text::verdict_tone(e.verdict)));
-    }
-    if (!e.headline.empty()) {
+        section(col, "The adapter now", fonts_, c_);
+        if (e.verdict == "gone") {
+            para(col, "The adapter is gone.", fonts_.body, c_.warn);
+        } else {
+            const Tone vt = core::text::verdict_tone(e.verdict);
+            lv_obj_t* r = bare(col);
+            lv_obj_set_size(r, lv_pct(100), LV_SIZE_CONTENT);
+            lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_column(r, 6, 0);
+            chip(r, core::text::verdict_word(e.verdict), fonts_.strong, tone_color(c_, vt), tone_tint(c_, vt));
+            if (!e.headline.empty()) {
+                lv_obj_t* hl = text(r, e.headline, fonts_.small, c_.text);
+                lv_obj_set_flex_grow(hl, 1);
+                lv_label_set_long_mode(hl, LV_LABEL_LONG_MODE_WRAP);
+            }
+        }
+    } else if (!e.headline.empty()) {
         para(col, e.headline, fonts_.small, c_.text);
     }
     if (e.needs_reboot) {
-        para(col, "Reboot to finish.", fonts_.small, c_.warn);
+        para(col, "Reboot to finish.", fonts_.strong, c_.warn);
     }
     for (const auto& n : e.notes) {
         para(col, n, fonts_.small, c_.text2);
     }
-    if (ok && e.text.empty() && e.verdict.empty() && run_kind_ != RunKind::Radio) {
-        const std::string what = !plan_.summary.empty() ? plan_.summary : run_title(static_cast<int>(run_kind_));
-        para(col, what, fonts_.body, c_.text);
-        if (run_.steps > 0) {
-            para(col, "All " + std::to_string(run_.steps) + " steps finished.", fonts_.small, c_.text2);
-        }
-    }
     if (!run_.log.empty()) {
-        lv_obj_t* h = para(col, ok ? "Output" : "Last output", fonts_.strong, c_.text);
-        lv_obj_set_style_margin_top(h, 4, 0);
+        section(col, ok ? "Output" : "Last output", fonts_, c_);
+        lv_obj_t* lk = card(col, c_.card, 5);
+        lv_obj_set_style_border_color(lk, c_.border, 0);
+        lv_obj_set_style_border_width(lk, 1, 0);
         for (const auto& l : run_.log) {
-            para(col, l, fonts_.mono, c_.text2);
+            para(lk, l, fonts_.mono, c_.text2);
         }
     }
 }
 
 void Panel::draw_lookup(lv_obj_t* area) {
     lv_obj_t* field = bare(area);
-    lv_obj_set_pos(field, view::kPad, 5);
-    lv_obj_set_size(field, view::kScreenWidth - 2 * view::kPad, 22);
+    lv_obj_set_pos(field, view::kPad, 6);
+    lv_obj_set_size(field, view::kScreenWidth - 2 * view::kPad, 24);
     lv_obj_set_style_bg_color(field, c_.card, 0);
     lv_obj_set_style_bg_opa(field, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(field, c_.brass, 0);
     lv_obj_set_style_border_width(field, 1, 0);
-    lv_obj_set_style_radius(field, 2, 0);
+    lv_obj_set_style_radius(field, 5, 0);
     if (lookup_text_.empty()) {
-        lv_obj_t* ph = text(field, "vid:pid or a name, like 0bda:8812", fonts_.small, c_.text2);
-        lv_obj_align(ph, LV_ALIGN_LEFT_MID, 8, 0);
-        rect(field, 6, 5, 1, 12, c_.brass);
+        lv_obj_t* ph = text(field, "A USB id or a name, like 0bda:8812", fonts_.small, c_.text2);
+        lv_obj_align(ph, LV_ALIGN_LEFT_MID, 10, 0);
+        rect(field, 7, 6, 1, 12, c_.brass);
     } else {
         lv_obj_t* t = text(field, lookup_text_, fonts_.mono_md, c_.text);
-        lv_obj_align(t, LV_ALIGN_LEFT_MID, 6, 0);
+        lv_obj_align(t, LV_ALIGN_LEFT_MID, 7, 0);
         lv_obj_update_layout(t);
-        rect(field, 6 + lv_obj_get_width(t) + 1, 5, 1, 12, c_.brass);
+        rect(field, 7 + lv_obj_get_width(t) + 1, 6, 1, 12, c_.brass);
     }
 
-    lv_obj_t* col = scroll_column(area, 30, view::kContentHeight - 30);
+    lv_obj_t* col = scroll_column(area, 32, view::kContentHeight - 32);
+    lv_obj_set_style_pad_top(col, 4, 0);
     if (query_ && query_->tag == "lookup") {
-        para(col, "Looking...", fonts_.small, c_.text2);
+        para(col, "Looking it up...", fonts_.small, c_.text2);
         return;
     }
     if (!lookup_done_) {
-        para(col, "Type a USB id from the adapter's label or lsusb, or part of a chipset or "
-                  "product name. Enter looks it up in AirDriver's database and in this kernel.",
+        para(col, "Type the id from the adapter's label or from lsusb, or part of a chipset or product name.",
              fonts_.small, c_.text2);
+        para(col, "Enter checks AirDriver's database and this kernel's own drivers.", fonts_.small, c_.text2);
         return;
     }
     if (!lookup_.ok) {
@@ -1402,7 +1840,7 @@ void Panel::draw_lookup(lv_obj_t* area) {
         return;
     }
     if (lookup_.matches.empty()) {
-        para(col, "Not in AirDriver's database.", fonts_.body, c_.text);
+        para(col, "Not in AirDriver's database", fonts_.serif, c_.text);
         if (!lookup_.kernel_claims.empty()) {
             std::string k;
             for (const auto& kc : lookup_.kernel_claims) {
@@ -1418,19 +1856,33 @@ void Panel::draw_lookup(lv_obj_t* area) {
         }
         return;
     }
+    bool first = true;
     for (const auto& m : lookup_.matches) {
+        if (!first) {
+            lv_obj_t* rule = bare(col);
+            lv_obj_set_size(rule, lv_pct(100), 1);
+            lv_obj_set_style_bg_color(rule, c_.border, 0);
+            lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
+            lv_obj_set_style_margin_ver(rule, 3, 0);
+        }
+        first = false;
         const bool named = m.name.rfind(m.vendor, 0) == 0;
-        lv_obj_t* name = para(col, named ? m.name : m.vendor + " " + m.name, fonts_.strong, c_.text);
-        lv_obj_set_style_margin_top(name, 3, 0);
+        lv_obj_t* r = bare(col);
+        lv_obj_set_size(r, lv_pct(100), LV_SIZE_CONTENT);
+        const bool here = !m.kernel_here.empty();
+        lv_obj_t* ch = chip(r, here ? "In kernel" : "Build", fonts_.strong, here ? c_.good : c_.warn,
+                            here ? c_.tint_good : c_.tint_warn);
+        lv_obj_align(ch, LV_ALIGN_TOP_RIGHT, 0, 0);
+        lv_obj_update_layout(ch);
+        lv_obj_t* nl = text(r, named ? m.name : m.vendor + " " + m.name, fonts_.strong, c_.text);
+        lv_obj_set_width(nl, view::kScreenWidth - 2 * view::kPad - 4 - lv_obj_get_width(ch) - 6);
+        lv_label_set_long_mode(nl, LV_LABEL_LONG_MODE_WRAP);
         std::string bits = m.id;
         if (!m.wifi.empty()) bits += "  " + m.wifi;
         if (!m.band.empty()) bits += "  " + m.band;
         para(col, bits, fonts_.mono, c_.text2);
-        if (!m.kernel_here.empty()) {
-            para(col, "This kernel: " + m.kernel_here, fonts_.small, c_.good);
-        } else {
-            para(col, "This kernel: no driver; needs an out-of-tree build", fonts_.small, c_.warn);
-        }
+        para(col, here ? "This kernel: " + m.kernel_here : "This kernel has no driver; it needs an out-of-tree build.",
+             fonts_.small, here ? c_.text : c_.warn);
         std::string caps = std::string("Monitor ") + (m.monitor_mode ? "claimed" : "no") + ", injection " +
                            (m.injection ? (*m.injection ? "claimed" : "no") : "unknown");
         if (!m.injection_quality.empty()) caps += " (" + m.injection_quality + ")";
@@ -1444,10 +1896,11 @@ void Panel::draw_lookup(lv_obj_t* area) {
             para(col, ex, fonts_.tiny, c_.text2);
         }
     }
-    para(col, lookup_.kernel_source == "modules.alias" ? "Kernel answers come from this kernel."
-                                                         : "Kernel answers come from the reference table for " +
-                                                               lookup_.kernel_table + ".",
-         fonts_.tiny, c_.text2);
+    lv_obj_t* src = para(col, lookup_.kernel_source == "modules.alias"
+                                  ? "Kernel answers come from this kernel."
+                                  : "Kernel answers come from the reference table for " + lookup_.kernel_table + ".",
+                         fonts_.tiny, c_.text2);
+    lv_obj_set_style_margin_top(src, 4, 0);
 }
 
 void Panel::draw_device(lv_obj_t* col) {
@@ -1462,12 +1915,30 @@ void Panel::draw_device(lv_obj_t* col) {
         lv_obj_set_width(vl, view::kScreenWidth - 2 * view::kPad - 4 - 84);
         lv_label_set_long_mode(vl, LV_LABEL_LONG_MODE_WRAP);
     };
-    auto have = [&](bool v) { return v ? c_.text : c_.warn; };
+    auto have = [&](const std::string& k, bool v) {
+        row(k, v ? "installed" : "missing", false, v ? c_.text : c_.warn);
+    };
 
     if (!snapshot_loaded_) {
         para(col, "Reading the device...", fonts_.body, c_.text2);
         return;
     }
+
+    // The one answer this page owes: can this board take a driver right now?
+    const bool can_build = d.headers && d.build_tools;
+    const bool can_test = d.iw;
+    const Tone tone = can_build && can_test ? Tone::Good : Tone::Caution;
+    lv_obj_t* k = card(col, tone_tint(c_, tone), 7);
+    para(k, can_build && can_test ? "Ready for drivers" : "Ready to load drivers", fonts_.serif,
+         tone_color(c_, tone));
+    std::string need;
+    if (!can_build) need += "Building one needs kernel headers and build tools; a build installs them. ";
+    if (!can_test) need += "Radio tests need iw: press T to install the tools.";
+    para(k, need.empty() ? "In-kernel drivers load, out-of-tree builds have what they need, and radio tests can run."
+                         : need,
+         fonts_.small, c_.text);
+
+    section(col, "The board", fonts_, c_);
     row("Board", d.model.empty() ? "unknown" : d.model, false, c_.text);
     row("Kernel", d.kernel, true, c_.text);
     row("System", d.distro, false, c_.text);
@@ -1475,31 +1946,28 @@ void Panel::draw_device(lv_obj_t* col) {
     mem += d.swap_total_mb && *d.swap_total_mb > 0 ? ", swap " + core::text::megabytes(d.swap_total_mb) : ", no swap";
     row("Memory", mem, true, c_.text);
     row("Disk free", core::text::megabytes(d.disk_free_mb), true, c_.text);
-    row("Headers", core::text::yes_no(d.headers), false, have(d.headers));
-    row("Build tools", core::text::yes_no(d.build_tools), false, have(d.build_tools));
-    row("DKMS", d.dkms ? "yes" : "no (installed with a build)", false, c_.text);
-    row("iw", core::text::yes_no(d.iw), false, have(d.iw));
-    row("aircrack-ng", core::text::yes_no(d.aircrack), false, have(d.aircrack));
     row("Internet", core::text::tri(d.internet), false, d.internet.value_or(true) ? c_.text : c_.warn);
     for (const auto& o : d.onboard) {
-        row("Onboard", o.name + " " + o.driver + " (" + o.bus + "), protected", true, c_.text);
+        row("Own Wi-Fi", o.name + " " + o.driver + " (" + o.bus + "), never touched", false, c_.text);
     }
-    row("Kernel table", snap_.kernel_source == "modules.alias" ? "this kernel's modules.alias"
-                                                               : "reference, " + snap_.kernel_table,
-        false, c_.text);
-    row("Database", std::to_string(snap_.db_families) + " chipsets, " + std::to_string(snap_.db_ids) + " USB ids",
-        false, c_.text);
+
+    section(col, "For building", fonts_, c_);
+    have("Headers", d.headers);
+    have("Build tools", d.build_tools);
+    row("DKMS", d.dkms ? "installed" : "comes with the first build", false, c_.text);
+
+    section(col, "For radio tests", fonts_, c_);
+    have("iw", d.iw);
+    have("aircrack-ng", d.aircrack);
 
     if (!d.build_risks.empty()) {
-        lv_obj_t* h = para(col, "Before building a driver", fonts_.strong, c_.text);
-        lv_obj_set_style_margin_top(h, 4, 0);
+        section(col, "Before building a driver", fonts_, c_);
         for (const auto& r : d.build_risks) {
             para(col, r, fonts_.small, c_.warn);
         }
     }
 
-    lv_obj_t* h = para(col, "DKMS drivers", fonts_.strong, c_.text);
-    lv_obj_set_style_margin_top(h, 4, 0);
+    section(col, "DKMS drivers", fonts_, c_);
     if (!drivers_loaded_) {
         para(col, "Reading...", fonts_.small, c_.text2);
     } else if (!drivers_.ok) {
@@ -1517,12 +1985,22 @@ void Panel::draw_device(lv_obj_t* col) {
         }
     }
 
-    lv_obj_t* colophon = para(col,
-                              std::string("AirDriver for Cardputer Zero ") + AIRDRIVER_CZ_VERSION +
-                                  ", engine " + snap_.engine_version + ", bridge " + snap_.bridge_version +
-                                  ". Set in Inter and JetBrains Mono, both under the SIL Open Font License.",
-                              fonts_.tiny, c_.text2);
-    lv_obj_set_style_margin_top(colophon, 6, 0);
+    section(col, "Where answers come from", fonts_, c_);
+    row("Kernel table", snap_.kernel_source == "modules.alias" ? "this kernel's modules.alias"
+                                                               : "reference, " + snap_.kernel_table,
+        false, c_.text);
+    row("Database", std::to_string(snap_.db_families) + " chipsets, " + std::to_string(snap_.db_ids) + " USB ids",
+        false, c_.text);
+
+    section(col, "About", fonts_, c_);
+    para(col,
+         std::string("AirDriver for Cardputer Zero ") + AIRDRIVER_CZ_VERSION + ", engine " + snap_.engine_version +
+             ", bridge " + snap_.bridge_version + ".",
+         fonts_.small, c_.text2);
+    para(col,
+         "Set in Source Serif 4 for the answers, Inter for reading and JetBrains Mono for anything measured or "
+         "typed, all under the SIL Open Font License. Light is warm paper with brass; dark is true black.",
+         fonts_.tiny, c_.text2);
 }
 
 } // namespace ui

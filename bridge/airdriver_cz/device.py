@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import socket
 from dataclasses import asdict, dataclass, field
@@ -53,6 +54,10 @@ class Device:
     swap_total_mb: Optional[int] = None
     disk_free_mb: Optional[int] = None
     onboard: list = field(default_factory=list)   # [Onboard]
+    # Is the USB-A port connected to the CM0? None: not a Cardputer Zero, or
+    # it could not be read. False: the USB-SW slider is on USB, so nothing
+    # plugged into USB-A can be seen. See usb_a_on().
+    usb_a_on: Optional[bool] = None
     demo: bool = False
 
     # -- derived judgements ---------------------------------------------------
@@ -142,6 +147,28 @@ def _internet(timeout: float = 1.2) -> bool:
     return False
 
 
+_USB_DEVICE = re.compile(r"^\d+-\d+(\.\d+)*$")     # 1-1, 1-1.3: not usb1, not 1-1:1.0
+
+
+def usb_a_on(sysfs: str = "/sys/bus/usb/devices") -> Optional[bool]:
+    """Whether the Cardputer Zero's USB-A port is connected to the CM0.
+
+    The CM0 has one USB controller, and the USB-SW slider on the side sends
+    it either to the USB-C port (USB: the device is a gadget to a computer)
+    or to the internal hub (HUB), which carries the USB-A port and the
+    Ethernet chip. On HUB the hub itself is always on the bus; on USB the bus
+    holds nothing but its root hub. So "any device below a root hub" means
+    HUB, and an empty bus means an adapter plugged into USB-A cannot be seen
+    whatever this app does. Measured on the device, 2026-12-12, with the
+    P4wnP1 gadget bound in both positions.
+    """
+    try:
+        names = os.listdir(sysfs)
+    except OSError:
+        return None
+    return any(_USB_DEVICE.match(n) for n in names)
+
+
 def onboard_interfaces(ifaces=None) -> list[Onboard]:
     """Wireless interfaces that are not a USB or PCI adapter: the board's own.
 
@@ -184,9 +211,18 @@ def gather(check_internet: bool = True) -> Device:
     except OSError:
         pass
     d.onboard = onboard_interfaces()
+    if d.is_cardputer_zero:
+        d.usb_a_on = usb_a_on()
     if check_internet:
         d.internet = _internet()
     return d
+
+
+# Simulator only: AIRDRIVER_CZ_DEMO_PORT=off shows the board with the USB-SW
+# slider on USB (no adapters, port off); =empty shows the port on with
+# nothing plugged in. Read only where there is no sysfs, so it cannot change
+# what a real device reports.
+DEMO_PORT_ENV = "AIRDRIVER_CZ_DEMO_PORT"
 
 
 def demo() -> Device:
@@ -206,4 +242,5 @@ def demo() -> Device:
         dkms=False, git=False, iw=False, aircrack=False, nmcli=True,
         internet=True, mem_total_mb=384, mem_avail_mb=None, swap_total_mb=0,
         disk_free_mb=9800,
-        onboard=[Onboard("wlan0", "brcmfmac", "sdio", True)], demo=True)
+        onboard=[Onboard("wlan0", "brcmfmac", "sdio", True)],
+        usb_a_on=os.environ.get(DEMO_PORT_ENV) != "off", demo=True)

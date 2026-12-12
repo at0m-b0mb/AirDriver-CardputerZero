@@ -31,7 +31,8 @@ class Contract(unittest.TestCase):
             self.assertIn(key, s)
         for a in s["adapters"]:
             self.assertIn(a["assessment"]["verdict"],
-                          ("working", "load", "firmware", "build", "contested", "unsupported"))
+                          ("working", "starting", "failing", "load", "firmware", "build",
+                           "contested", "unsupported"))
             self.assertEqual(len(a["assessment"]["stages"]), 6)
         # No hardware addresses: nothing in a snapshot identifies the radio.
         self.assertIsNone(re.search(r"(?i)\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b", json.dumps(s)))
@@ -50,6 +51,38 @@ class Contract(unittest.TestCase):
         self.assertEqual(l["kernel_claims"][0]["module"], "ath9k_htc")
         _rc, (l,), _ = bridge("lookup", "AWUS036ACH")
         self.assertIn("rtl8812au", [m["id"] for m in l["matches"]])
+
+
+class WhatReachesTheScreen(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(HERE))
+        from airdriver_cz import cli, device
+        self.cli, self.device = cli, device
+
+    def test_hardware_addresses_are_masked(self):
+        line = "wlan1   UP   00:C0:CA:12:34:56 <BROADCAST,MULTICAST,UP,LOWER_UP>"
+        out = self.cli.mask_addresses(line)
+        self.assertNotIn("00:C0:CA", out)
+        self.assertIn("xx:xx:xx:xx:xx:xx <BROADCAST", out)
+        self.assertEqual(self.cli.mask_addresses("0bda:8812 at 12:34"), "0bda:8812 at 12:34")
+
+    def test_health_notes_read_for_this_device(self):
+        cz = self.device.demo()
+        notes = ["Module 'mt7921u' is loaded but no interface appeared yet.",
+                 "Unplug and re-plug the adapter, then run:  airdriver scan",
+                 "If it still doesn't show, try a different USB port (use USB 2.0 / a powered "
+                 "hub for high-power cards like the AWUS1900).",
+                 "", "Recent kernel log (dmesg):",
+                 "  [Sat] mt7921u 1-1.2:1.3: Failed to get patch semaphore",
+                 "  [Sat] mt7921u 1-1.2:1.3: Failed to get patch semaphore"]
+        out = self.cli.device_words(notes, cz)
+        text = "\n".join(out)
+        self.assertNotIn("airdriver scan", text)
+        self.assertNotIn("different USB port", text)
+        self.assertNotIn("AWUS1900", text)
+        self.assertIn("Unplug and re-plug the adapter. The list updates by itself.", out)
+        self.assertTrue(any("powered USB hub" in m for m in out))
+        self.assertEqual(text.count("Failed to get patch semaphore"), 1)   # said once
 
 
 @unittest.skipUnless(DEMO, "demo flows only exist where there is no sysfs")
@@ -73,6 +106,19 @@ class DemoFlows(unittest.TestCase):
         _rc, lines, _ = bridge("radio", "0cf3:9271")
         self.assertFalse(lines[-1]["ok"])
 
+    def test_the_port_off_state_has_no_adapters_and_says_so(self):
+        env = dict(os.environ, AIRDRIVER_CZ_DEMO_PORT="off")
+        _rc, (s,), _ = bridge("snapshot", "--no-internet", env=env)
+        self.assertEqual(s["adapters"], [])
+        self.assertIs(s["device"]["usb_a_on"], False)
+        env["AIRDRIVER_CZ_DEMO_PORT"] = "empty"
+        _rc, (s,), _ = bridge("snapshot", "--no-internet", env=env)
+        self.assertEqual(s["adapters"], [])
+        self.assertIs(s["device"]["usb_a_on"], True)
+        _rc, (s,), _ = bridge("snapshot", "--no-internet")
+        self.assertTrue(s["adapters"])
+        self.assertIs(s["device"]["usb_a_on"], True)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -86,6 +132,37 @@ class LookupKernelHere(unittest.TestCase):
         _rc, (l,), _ = bridge("lookup", "8812au")
         self.assertFalse(l["by_id"])
         self.assertTrue(all("kernel_here" in m for m in l["matches"]))
+
+
+@unittest.skipUnless(DEMO, "the demo adapters need a host without sysfs")
+class WhatWasReviewedIsWhatRuns(unittest.TestCase):
+    def test_a_plan_carries_a_digest_and_the_run_accepts_it(self):
+        _, plan, _ = bridge("plan", "install", "0bda:8812")
+        digest = plan[0]["digest"]
+        self.assertRegex(digest, r"^[0-9a-f]{16}$")
+        rc, lines, err = bridge("run", "install", "0bda:8812", "--expect", digest)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines[0]["t"], "begin")
+        self.assertTrue(lines[-1]["ok"])
+
+    def test_a_different_plan_is_refused_before_anything_runs(self):
+        # The digest of the load plan, handed to a build: not what was reviewed.
+        _, plan, _ = bridge("plan", "install", "0bda:8812")
+        rc, lines, err = bridge("run", "install", "0bda:8812", "--build",
+                                "--expect", plan[0]["digest"])
+        self.assertEqual(rc, 4, err)
+        self.assertEqual(len(lines), 1, "nothing may be announced or run")
+        self.assertEqual(lines[0]["t"], "end")
+        self.assertFalse(lines[0]["ok"])
+        self.assertTrue(lines[0]["refused"])
+        self.assertEqual(lines[0]["code"], "plan_changed")
+
+    def test_the_digest_names_what_runs_not_how_it_is_described(self):
+        _, load, _ = bridge("plan", "install", "0bda:8812")
+        _, again, _ = bridge("plan", "install", "0bda:8812")
+        _, build, _ = bridge("plan", "install", "0bda:8812", "--build")
+        self.assertEqual(load[0]["digest"], again[0]["digest"])
+        self.assertNotEqual(load[0]["digest"], build[0]["digest"])
 
 
 @unittest.skipUnless(DEMO and hasattr(os, "killpg"), "demo run needs a host without sysfs")
@@ -111,3 +188,76 @@ class Stop(unittest.TestCase):
         self.assertEqual(lines[-1]["code"], "stopped")
         self.assertIn("dpkg --configure -a", lines[-1]["message"])
         self.assertEqual(p.returncode, 130)
+
+
+STOP_IN_A_STEP = r"""
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from airdriver.core.installer import Executor, InstallPlan, Step
+from airdriver.core.system import SystemInfo
+from airdriver_cz import cli
+
+marker = sys.argv[2]
+plan = InstallPlan(adapter=None, chipset=None, method="test", summary="two steps",
+                   needs_reboot=False)
+plan.steps.append(Step(title="an optional step that takes a while",
+                       shell="echo started; sleep 30", optional=True))
+plan.steps.append(Step(title="the step that must not run", shell="touch " + marker))
+info = SystemInfo(os="Linux", is_linux=True, distro_id="debian", distro_name="test",
+                  is_debian_based=True, arch="aarch64", kernel_release="test",
+                  headers_installed=True, build_tools=True, secure_boot="off",
+                  has_internet=True)
+cli._stoppable()
+try:
+    Executor(info, dry_run=False).run(plan, log=lambda s: print(s, flush=True))
+except cli.Stopped:
+    print("STOPPED", flush=True)
+    sys.exit(130)
+print("RAN TO THE END", flush=True)
+"""
+
+
+@unittest.skipUnless(hasattr(os, "killpg"), "needs process groups")
+class StopInsideAStep(unittest.TestCase):
+    """A stop that lands in an optional step ends the run.
+
+    The executor forgives a failing optional step and goes on to the next
+    one. A stop must not be forgiven the same way: found under real sudo,
+    where stopping during 'apt-get update' let the install that followed run
+    to the end, unstoppable.
+    """
+
+    def test_a_stop_in_an_optional_step_does_not_reach_the_next_step(self):
+        import signal
+        import tempfile
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            marker = os.path.join(d, "ran")
+            p = subprocess.Popen([sys.executable, "-I", "-c", STOP_IN_A_STEP,
+                                  os.path.dirname(RUN), marker],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 start_new_session=True)
+            try:
+                for line in p.stdout:
+                    if "started" in line:
+                        break
+                time.sleep(0.2)
+                began = time.monotonic()
+                p.send_signal(signal.SIGTERM)
+                out, err = p.communicate(timeout=20)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+            self.assertIn("STOPPED", out, err)
+            self.assertNotIn("RAN TO THE END", out)
+            self.assertEqual(p.returncode, 130, err)
+            self.assertFalse(os.path.exists(marker), "the next step ran after the stop")
+            self.assertLess(time.monotonic() - began, 10)
+
+    def test_stopped_is_not_an_ordinary_exception(self):
+        sys.path.insert(0, os.path.dirname(RUN))
+        try:
+            from airdriver_cz import cli
+        finally:
+            sys.path.pop(0)
+        self.assertFalse(issubclass(cli.Stopped, Exception))

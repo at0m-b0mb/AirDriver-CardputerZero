@@ -173,3 +173,8 @@
  * a 20-character PSK on a 320x170 screen. LVGL 9.x ships its own
  * libqrcodegen under this flag, so no external dependency is added. */
 #define LV_USE_QRCODE                      1
+
+/* Where a line may break. LVGL's default also breaks after . : - and _, which
+ * splits what this panel shows most: "0bda:" / "8812", "dpkg --" / "configure",
+ * a module name at its underscore. Words and commands break at spaces. */
+#define LV_TXT_BREAK_CHARS                 " ,;)]}"

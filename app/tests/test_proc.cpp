@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include <chrono>
+#include <csignal>
 #include <thread>
 #include <vector>
 
@@ -63,6 +64,32 @@ int main() {
         CHECK(p.start({"/nonexistent/airdriver-bridge"}, nullptr, err));   // fork works; exec fails
         run_to_end(p);
         CHECK_EQ(p.exit_code(), 127);
+    }
+    {
+        // A password written to a child that has already gone must not take
+        // the panel with it: SIGPIPE is ignored here once a Proc has started.
+        struct sigaction sa {};
+        CHECK(sigaction(SIGPIPE, nullptr, &sa) == 0);
+        CHECK(sa.sa_handler == SIG_IGN);
+        Proc p;
+        std::string err;
+        std::string secret = "to a child that never reads it";
+        CHECK(p.start({"/nonexistent/airdriver-bridge"}, &secret, err));
+        CHECK(secret.empty());
+        run_to_end(p);
+        CHECK_EQ(p.exit_code(), 127);
+    }
+    {
+        // ...but the child gets the default back. An ignored SIGPIPE is
+        // inherited across exec, and then 'yes | head' does not end quietly:
+        // yes is told EPIPE and complains. apt and make pipelines rely on it.
+        Proc p;
+        std::string err;
+        CHECK(p.start({"/bin/sh", "-c", "yes | head -n 1"}, nullptr, err));
+        auto lines = run_to_end(p);
+        CHECK_EQ(lines.size(), size_t(1));
+        CHECK(p.stderr_text().empty());
+        CHECK_EQ(p.exit_code(), 0);
     }
     {
         std::string s = "secret";

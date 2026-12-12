@@ -17,7 +17,7 @@ struct Stage {
 };
 
 struct Assessment {
-    std::string verdict;   // working | load | firmware | build | contested | unsupported
+    std::string verdict;   // working | starting | failing | load | firmware | build | contested | unsupported
     std::string headline;
     std::string detail;
     std::string driver;
@@ -86,6 +86,9 @@ struct Device {
     std::optional<int> swap_total_mb;
     std::optional<int> disk_free_mb;
     std::vector<Onboard> onboard;
+    // Is the USB-A port connected to the CM0? Unset: not a Cardputer Zero or
+    // not readable. False: the USB-SW slider is on USB, adapters cannot be seen.
+    std::optional<bool> usb_a_on;
     std::vector<std::string> build_risks;
 };
 
@@ -119,6 +122,7 @@ struct Plan {
     bool needs_reboot = false;
     bool runnable = false;
     int step_timeout_min = 0;
+    std::string digest;          // names what would run; handed back to `run --expect`
     std::vector<std::string> warnings;
     std::vector<std::string> refusals;
     std::vector<std::string> risks;

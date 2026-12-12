@@ -13,9 +13,12 @@ panel built for the Cardputer Zero's 320×170 screen and keyboard.
 | ![Build plan](screenshot/review-build-dark.png) | ![Running](screenshot/running-dark.png) |
 | ![Lookup](screenshot/lookup-light.png) | ![Device](screenshot/device-dark.png) |
 
-> **Status: 0.1.0, not yet run on a Cardputer Zero.** Everything here was
-> built and tested in the macOS simulator and in an arm64 Debian trixie
-> container. The checklist at the end lists what only the device can confirm.
+> **Status: 0.1.0, first run on a Cardputer Zero on 2026-12-12.** It installs,
+> opens from the launcher, reads the board, and took an install through sudo to
+> its result there (that was the build before the fixes listed under
+> Unreleased in the changelog). No adapter has been brought to Working on the device yet:
+> the one tried so far cannot be started by its in-kernel driver on this port.
+> The checklist at the end marks what the device has confirmed and what is open.
 
 ## What it shows
 
@@ -31,17 +34,26 @@ verdict and a six-mark readiness chain:
 | Monitor | the radio test switched it to monitor mode | the database says it can |
 | Injection | the radio test's injection test passed | the database says it can |
 
-Filled marks are proven on this board, hollow marks are claims, faint marks
-are not yet known. The verdicts:
+Solid marks are proven on this board, rings are claims, faint dots are not yet
+known, a red mark failed here. The verdicts:
 
 | Verdict | Meaning |
 |---|---|
 | Working | a driver is bound and the interface is up |
-| Load | this kernel ships a driver; install loads it, no build |
+| Starting | the driver is loaded and bound, and the interface has not appeared yet |
+| Load | this kernel ships a driver that is not loaded; install loads it, no build |
 | Firmware | the driver is here but its firmware file is missing; install fetches it |
 | Build | only an out-of-tree driver supports it |
 | Check | the vid:pid is shared by several chipsets; the detail says which way to bet |
+| Won't start | the driver is already loaded and the kernel already tried it on this adapter and gave up; the page gives the kernel's reason, and offers no install because one would change nothing |
 | No driver | neither this kernel nor the database has one |
+
+**The USB-A port.** The Cardputer Zero has one USB controller and a slider,
+USB-SW, that gives it either to the USB-C socket (a link to a computer) or to
+the hub with the USB-A port. With the slider on USB the port is off and no
+adapter can appear, so instead of an empty list the page says so and shows the
+slider moving to HUB. It knows from the USB bus: with the port on, the board's
+own hub is there.
 
 **Detail.** The kernel module that would claim it (read from this kernel's
 own `modules.alias`, the way `modprobe` matches), the chipset's claimed
@@ -60,6 +72,7 @@ for the running kernel; the colophon.
 
 | Key | Where | Does |
 |---|---|---|
+| Enter | detail | the next step the page shows: install when a driver can be loaded, otherwise the radio test; never a build |
 | I | detail | install: load the in-kernel driver (plus firmware if missing) |
 | B | detail | build the out-of-tree driver instead, even if the kernel has one |
 | T | detail | radio test: prove monitor mode and injection |
@@ -68,7 +81,7 @@ for the running kernel; the colophon.
 | R | adapters | read the adapters again (it also updates on hotplug) |
 | D | device | light / dark |
 | Tab | anywhere | next page |
-| F X / Z C | lists | up, down / back, open (as on the other Cardputer apps) |
+| F X / Z C | lists | up, down / back, open (as on the other Cardputer apps); hold F or X to keep moving |
 | Esc | | back; hold on a page to exit |
 
 Every change goes through the same flow: **plan → review → password →
@@ -84,13 +97,24 @@ until you press Y.
   never listed, and any plan that would unload, blacklist or remove its driver
   is refused, as is `airmon-ng check kill`. AirDriver's database has a USB
   brcmfmac entry, so this case is real.
+- **Only the adapter is touched.** The steps that unblock and raise a radio
+  after a driver loads skip the board's own radio by name, and a plan that
+  would act on every radio at once is refused. Hardware addresses in a run's
+  output are masked before they reach the screen.
+- **Done means working.** A run whose steps all succeeded but left the adapter
+  without an interface ends as "Not working yet", in amber, with the kernel's
+  reason, not as "Done".
 - **Claims are not proofs.** The database's "supports monitor mode" is drawn
   hollow until the radio test proves it on this board with this driver. A
   proof made with one driver does not carry over to another.
 - **The radio test always gives the adapter back**, to managed mode and to
   NetworkManager, even when it fails or is stopped.
-- **Stopping is honest.** Esc during a run stops the step in progress; if that
-  was a package install, the result says to run `sudo dpkg --configure -a`.
+- **Stopping is honest.** Esc during a run stops the step in progress and no
+  later step starts; if that was a package install, the result says to run
+  `sudo dpkg --configure -a`.
+- **What you reviewed is what runs.** A plan that arrives for a question you
+  have already left is not shown, Y does nothing until the plan has been on
+  screen for a moment, and the run carries the reviewed plan's digest.
 
 ### How it gets root
 
@@ -99,10 +123,13 @@ anything needs no privilege; changing drivers does. After you confirm a plan,
 the panel shows the exact command it will run:
 
 ```
-sudo -S -k -p "" -- /usr/bin/python3 -I /usr/lib/airdriver-cz/run.py run install 0bda:8812
+sudo -S -k -p "" -- /usr/bin/python3 -I /usr/lib/airdriver-cz/run.py run install 0bda:8812 --expect e5f9e006021655b3
 ```
 
-and asks for your password on the keyboard. The password goes to sudo on its
+and asks for your password on the keyboard. `--expect` is the digest of the
+plan you just reviewed. The run works the plan out again, as root, from the
+system as it is by then; if what it would do is no longer what was on screen,
+it refuses and runs nothing. The password goes to sudo on its
 standard input, the pipe is closed, and the buffer is overwritten. `-k` means
 a cached sudo ticket is never used silently: each run is its own decision.
 If `sudo -n -k true` succeeds for this user (a NOPASSWD rule; a cached
@@ -182,6 +209,25 @@ and the panel suite (keyboard map, words and commands, JSON parsing against
 fixtures captured from the real bridge, the child-process runner with a fake
 bridge, and WCAG contrast for every text pairing in both themes).
 
+It also drives the run flow through the simulator with replayed keys
+(`app/tests/flows.sh`): a plan for a question already left is not shown, a Y
+that lands before the plan could be read does nothing, a reviewed plan runs,
+and a stopped run ends as stopped.
+
+```bash
+tools/sudo-e2e.sh
+```
+
+That one needs Docker or Colima. In a throwaway Debian trixie container (the
+release the device runs: sudo 1.9.16 with `use_pty` on, and no terminal, as
+under the launcher), it starts real runs the way the panel does and checks that a wrong
+password is refused in words the panel recognises and changes nothing, that a
+cached sudo ticket does not skip the password, that a run whose plan is not
+the reviewed one is refused, that stopping ends the run in either kind of step
+and leaves no process behind, that `sudo dpkg --configure -a` recovers a
+stopped install, and that the run then completes. It cannot say anything about
+a Wi-Fi adapter: a container has none.
+
 `tools/capture.sh` screenshots every screen in both themes.
 
 ## What it cannot know
@@ -195,24 +241,38 @@ bridge, and WCAG contrast for every text pairing in both themes).
 
 ## On-device checklist
 
-Before calling 0.1.0 working on a Cardputer Zero:
+Before calling 0.1.0 working on a Cardputer Zero. Seen on the device on
+2026-12-12: 1; 5 (a plugged adapter appeared in the list; the delay was not
+timed); in 6, the right password ran an install to its result from the
+launcher (a wrong password was not tried, and no adapter reached Working);
+and for 11, one adapter: an MT7921AU that the in-kernel mt7921u cannot start
+on the USB-A port (probe error -110, while the battery was charging; not yet
+tried through a powered hub). Everything else is open.
 
 1. Install the .deb; the launcher shows AirDriver with its icon within a few seconds.
 2. Shift and symbols type correctly in Lookup (`0bda:8812` needs Shift for `:`).
 3. F, X, Z, C move in lists but type as letters in Lookup and the password field.
-4. With nothing plugged in: "No adapter plugged in", and `wlan0` is absent.
+4. With nothing plugged in and USB-SW on HUB: "Plug in a Wi-Fi adapter", and `wlan0`
+   is absent. With USB-SW on USB: the page asks for the slider instead.
 5. Plug an adapter: the list updates within about two seconds.
 6. Install on an in-kernel adapter (rtw88, mt76, ath9k_htc): wrong password says
    so and changes nothing; right password loads the driver; verdict becomes Working.
-7. sudo's output arrives with CRLF line endings under `use_pty`; the log shows no stray characters.
+   (The sudo half of this is covered by `tools/sudo-e2e.sh`; the driver half is not.)
+7. The run log shows no stray characters. (Under the launcher sudo has no terminal
+   and, in the container test, writes plain line endings; the panel strips CR either way.)
 8. Radio test on an adapter with an interface: monitor proven; adapter back in
    NetworkManager afterwards; `wlan0` still connected throughout.
-9. Esc during a long step stops it and the result says so.
+9. Esc during a long step stops it and the result says so. (Covered by
+   `tools/sudo-e2e.sh` for apt steps; a driver compile has not been stopped for real.)
 10. Device page: real MemTotal and swap; the build warning matches them.
 11. High-draw adapter (RTL8812AU, RTL8814AU) on the USB-A port: note whether it browns out.
 12. Monitor mode with rtw88: record which chips pass.
+13. Hold X on the Device page: it keeps scrolling. Hold Y on a plan: it runs once.
+14. After closing the app, its log line `lvgl pool: peak N KB of M KB` (journal)
+    shows a peak far below the pool; the simulator peaks near 400 KB of the
+    device's 8 MB.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). Fonts: Inter and JetBrains Mono, SIL Open Font
-License 1.1.
+MIT. See [LICENSE](LICENSE). Fonts: Source Serif 4, Inter and JetBrains Mono,
+SIL Open Font License 1.1.

@@ -49,6 +49,14 @@ bool Proc::start(const std::vector<std::string>& argv, std::string* secret, std:
         error = "nothing to start";
         return false;
     }
+    // Writing the password to a child that has already gone (sudo missing, an
+    // exec that failed) raises SIGPIPE, whose default is to kill this process:
+    // the panel would vanish instead of saying the run could not start. It is
+    // ignored here, once, and the write below reports EPIPE instead. The child
+    // gets the default back before exec, since an ignored signal is inherited
+    // and apt, make and shell pipelines all rely on SIGPIPE ending a writer.
+    static const bool sigpipe_ignored = std::signal(SIGPIPE, SIG_IGN) != SIG_ERR;
+    (void)sigpipe_ignored;
     int in_pipe[2], out_pipe[2], err_pipe[2];
     if (pipe(in_pipe) != 0) {
         error = std::strerror(errno);
@@ -82,6 +90,7 @@ bool Proc::start(const std::vector<std::string>& argv, std::string* secret, std:
     if (pid == 0) {
         // Its own process group, so a stop reaches the whole tree it starts.
         setpgid(0, 0);
+        std::signal(SIGPIPE, SIG_DFL);
         dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
         dup2(err_pipe[1], STDERR_FILENO);
@@ -208,9 +217,11 @@ bool Proc::poll(const std::function<void(const std::string&)>& on_line) {
 
 void Proc::terminate() {
     if (pid_ > 0) {
-        // The child leads its own group (setpgid above). The group signal may
-        // be refused for members running as root; sudo itself, whose real uid
-        // is ours, accepts it and relays SIGTERM to the bridge.
+        // The child leads its own group (setpgid above). The group signal
+        // skips members running as root; sudo itself, whose real uid is ours,
+        // accepts it and relays SIGTERM to the bridge, which stops its own
+        // children. Checked under Debian trixie's sudo 1.9.16 (use_pty on, no
+        // terminal, as under the launcher) by tools/sudo-e2e.sh.
         ::kill(-pid_, SIGTERM);
         ::kill(pid_, SIGTERM);
     }

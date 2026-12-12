@@ -1,6 +1,8 @@
 #!/bin/bash
-# Every host-runnable suite: the bridge (pytest or unittest) and the panel
-# (CTest, from the simulator build). None of them needs a device.
+# Every host-runnable suite: the bridge (pytest or unittest), the panel (CTest,
+# from the simulator build) and the panel's run flow driven through the
+# simulator. None of them needs a device. The privileged path under real sudo
+# is tools/sudo-e2e.sh, which needs Docker or Colima and is run separately.
 set -uo pipefail
 cd "$(dirname "$0")"
 fail=0
@@ -18,6 +20,12 @@ if [ -d "$BUILD" ]; then
     (cd "$BUILD" && ctest -C Debug --output-on-failure) || fail=1
 else
   echo "no panel build at $BUILD: configure it first (see README, Build)"; fail=1
+fi
+echo "=== flows ==="
+if [ -x "$BUILD/Debug/airdriver-cz" ]; then
+  app/tests/flows.sh || fail=1
+else
+  echo "no simulator binary in $BUILD: the flow tests were not run"; fail=1
 fi
 echo
 [ $fail -eq 0 ] && echo "ALL SUITES PASS" || echo "SUITE FAILURES"

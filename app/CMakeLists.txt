@@ -127,7 +127,7 @@ target_link_libraries(airdriver_cz_logger PUBLIC fmt::fmt)
 
 # ---------------------------------------------------------------- panel
 file(GLOB PLATFORM_SOURCES CONFIGURE_DEPENDS src/platform/*.cpp)
-file(GLOB APP_SOURCES CONFIGURE_DEPENDS src/app/*.cpp src/ui/*.cpp)
+file(GLOB APP_SOURCES CONFIGURE_DEPENDS src/app/*.cpp src/ui/*.cpp src/ui/*.c)
 
 add_executable(airdriver_cz src/main.cpp ${PLATFORM_SOURCES} ${APP_SOURCES})
 set_target_properties(airdriver_cz PROPERTIES OUTPUT_NAME airdriver-cz)

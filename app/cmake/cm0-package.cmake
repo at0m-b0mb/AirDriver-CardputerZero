@@ -32,6 +32,7 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-SemiBold.ttf"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/SourceSerif4-Semibold.ttf"
     DESTINATION share/airdriver-cz/fonts)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/images/airdriver-cz_100.png"
     DESTINATION share/APPLaunch/share/images)
@@ -43,6 +44,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../README.md" "${CMAKE_CURRENT_SOURCE
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE" DESTINATION share/doc/airdriver-cz RENAME copyright)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-OFL.txt"
               "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/JetBrainsMono-OFL.txt"
+              "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/SourceSerif4-OFL.txt"
     DESTINATION share/doc/airdriver-cz)
 
 set(CPACK_GENERATOR "DEB")

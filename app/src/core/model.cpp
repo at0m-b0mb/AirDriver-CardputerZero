@@ -171,6 +171,7 @@ Snapshot parse_snapshot(const std::string& text) {
     s.device.mem_total_mb = opt_num(d, "mem_total_mb");
     s.device.swap_total_mb = opt_num(d, "swap_total_mb");
     s.device.disk_free_mb = opt_num(d, "disk_free_mb");
+    s.device.usb_a_on = opt_flag(d, "usb_a_on");
     s.device.build_risks = strs(d, "build_risks");
     for (const auto& o : arr(d, "onboard")) {
         if (o.is_object()) {
@@ -221,6 +222,7 @@ Plan parse_plan(const std::string& text) {
     p.needs_reboot = flag(j, "needs_reboot");
     p.runnable = flag(j, "runnable");
     p.step_timeout_min = num(j, "step_timeout_min");
+    p.digest = str(j, "digest");
     p.warnings = strs(j, "warnings");
     p.refusals = strs(j, "refusals");
     p.risks = strs(j, "risks");

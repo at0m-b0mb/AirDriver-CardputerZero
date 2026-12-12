@@ -21,6 +21,10 @@ int main() {
 
     CHECK_EQ(std::string(text::verdict_word("load")), std::string("Load"));
     CHECK_EQ(std::string(text::verdict_word("unsupported")), std::string("No driver"));
+    CHECK_EQ(std::string(text::verdict_word("failing")), std::string("Won't start"));
+    CHECK_EQ(std::string(text::verdict_word("starting")), std::string("Starting"));
+    CHECK(text::verdict_tone("failing") == text::Tone::Bad);
+    CHECK(text::verdict_tone("starting") == text::Tone::Accent);
     CHECK_EQ(std::string(text::verdict_word("???")), std::string("Unknown"));
     CHECK(text::verdict_tone("working") == text::Tone::Good);
     CHECK(text::verdict_tone("unsupported") == text::Tone::Bad);

@@ -5,12 +5,20 @@
 //   AIRDRIVER_CZ_THEME   light | dark (overrides the saved setting)
 //   AIRDRIVER_CZ_PAGE    adapters | lookup | device | detail
 //   AIRDRIVER_CZ_KEYS    comma-separated keys to replay once loaded
-//                        (up, down, left, right, enter, esc, tab, bs, wait, or one character;
-//                        wait pauses a second, e.g. to let a demo run finish)
+//                        (up, down, left, right, enter, esc, tab, bs, wait, dump, or one
+//                        character; wait pauses a second, e.g. to let a demo run finish;
+//                        dump logs the panel's state line). A key normally waits, as a
+//                        person would, until the bridge has answered and the answer has
+//                        been on screen a moment. Two prefixes are for the flow tests:
+//                        !key is pressed 150 ms after the one before even while the
+//                        bridge is still working, ~key the instant the bridge answers.
 //   AIRDRIVER_CZ_SHOT    capture the screen after this many ms, then exit
 //   AIRDRIVER_CZ_SHOT_PATH  where the capture goes
 //   AIRDRIVER_CZ_BRIDGE  path to the bridge's run.py
 //   AIRDRIVER_CZ_ASK_PASSWORD=1  show the password step even in the simulator
+// The bridge's demo also reads AIRDRIVER_CZ_DEMO_PORT=off|empty (the USB-A port
+// off, or on with nothing in it) and AIRDRIVER_CZ_DEMO_FAILING=1 (drivers that
+// loaded and gave up); tools/capture.sh uses both.
 #include "app.h"
 
 #include "asset_manager.h"
@@ -45,6 +53,12 @@ namespace {
 
 constexpr const char* kInstalledBridge = "/usr/lib/airdriver-cz/run.py";
 constexpr uint32_t kWaitKey = 0xFFFFFFFFu;
+constexpr uint32_t kDumpKey = 0xFFFFFFFEu;
+
+struct ReplayKey {
+    uint32_t code = 0;
+    char mode = 0;   // 0: wait for the answer to settle; '!': do not wait; '~': the instant it answers
+};
 
 std::filesystem::path config_path() {
     const char* xdg = std::getenv("XDG_CONFIG_HOME");
@@ -100,8 +114,8 @@ std::string pick_python() {
     return access("/usr/bin/python3", X_OK) == 0 ? "/usr/bin/python3" : "python3";
 }
 
-std::vector<uint32_t> parse_keys(const char* spec) {
-    std::vector<uint32_t> keys;
+std::vector<ReplayKey> parse_keys(const char* spec) {
+    std::vector<ReplayKey> keys;
     if (!spec) {
         return keys;
     }
@@ -113,6 +127,11 @@ std::vector<uint32_t> parse_keys(const char* spec) {
             comma = s.size();
         }
         std::string name = s.substr(at, comma - at);
+        char mode = 0;
+        if (name.size() > 1 && (name[0] == '!' || name[0] == '~')) {
+            mode = name[0];
+            name.erase(0, 1);
+        }
         uint32_t code = 0;
         if (name == "up") code = LV_KEY_UP;
         else if (name == "down") code = LV_KEY_DOWN;
@@ -125,9 +144,10 @@ std::vector<uint32_t> parse_keys(const char* spec) {
         else if (name == "comma") code = ',';
         else if (name == "space") code = ' ';
         else if (name == "wait") code = kWaitKey;
+        else if (name == "dump") code = kDumpKey;
         else if (name.size() == 1) code = static_cast<uint8_t>(name[0]);
         if (code) {
-            keys.push_back(code);
+            keys.push_back({code, mode});
         } else if (!name.empty()) {
             LOG_WARN("AIRDRIVER_CZ_KEYS: ignoring '{}'", name);
         }
@@ -143,10 +163,18 @@ class Keys {
 public:
     explicit Keys(ui::Panel& panel) : panel_(panel) {
         platform::set_global_key_listener(on_key, this);
+        platform::set_key_repeat_listener(on_repeat, this);
     }
-    ~Keys() { platform::clear_global_key_listener(on_key, this); }
+    ~Keys() {
+        platform::clear_key_repeat_listener(on_repeat, this);
+        platform::clear_global_key_listener(on_key, this);
+    }
 
 private:
+    static void on_repeat(uint32_t key, void* user) {
+        static_cast<Keys*>(user)->panel_.key(key, false, true);
+    }
+
     static bool on_key(uint32_t key, const char*, bool long_pressed, void* user) {
         auto* self = static_cast<Keys*>(user);
         if (key == platform::kKeyPrintScreen) {
@@ -235,9 +263,10 @@ int Application::run() {
 
     const char* page = std::getenv("AIRDRIVER_CZ_PAGE");
     bool page_opened = page == nullptr;
-    std::vector<uint32_t> replay = parse_keys(std::getenv("AIRDRIVER_CZ_KEYS"));
+    std::vector<ReplayKey> replay = parse_keys(std::getenv("AIRDRIVER_CZ_KEYS"));
     size_t replayed = 0;
     int next_key_ms = 0;
+    int settle_ms = 0;   // replayed keys wait for an answer to be on screen, as a person would
     int shot_ms = 0;
     if (const char* s = std::getenv("AIRDRIVER_CZ_SHOT")) {
         shot_ms = std::max(1, std::atoi(s));
@@ -267,15 +296,28 @@ int Application::run() {
             else if (p == "detail") panel.open_detail();
             next_key_ms = elapsed + 250;
         }
-        if (page_opened && panel.loaded() && replayed < replay.size() && !panel.busy() &&
-            elapsed >= next_key_ms) {
-            const uint32_t k = replay[replayed++];
-            if (k == kWaitKey) {
-                next_key_ms = elapsed + 1000;
-            } else {
-                panel.key(k, false);
-                panel.tick();
-                next_key_ms = elapsed + 200;
+        if (panel.busy()) {
+            settle_ms = elapsed + 600;
+        }
+        if (page_opened && panel.loaded() && replayed < replay.size() && elapsed >= next_key_ms) {
+            const ReplayKey rk = replay[replayed];
+            const bool ready = rk.mode == '!' ? true
+                               : rk.mode == '~' ? !panel.busy()
+                               : !panel.busy() && elapsed >= settle_ms;
+            if (ready) {
+                ++replayed;
+                const char next_mode = replayed < replay.size() ? replay[replayed].mode : 0;
+                const int gap = next_mode == '!' ? 150 : next_mode == '~' ? 0 : 450;
+                if (rk.code == kWaitKey) {
+                    next_key_ms = elapsed + 1000;
+                } else if (rk.code == kDumpKey) {
+                    LOG_INFO("state: {}", panel.state_line());
+                    next_key_ms = elapsed + gap;
+                } else {
+                    panel.key(rk.code, false);
+                    panel.tick();
+                    next_key_ms = elapsed + gap;
+                }
             }
         }
         if (shot_ms > 0 && elapsed >= shot_ms && page_opened && panel.loaded() && !panel.busy() &&
@@ -296,6 +338,12 @@ int Application::run() {
     if (observer) {
         lv_observer_remove(observer);
     }
+    // The device's LVGL pool is fixed and small (a driver build needs the RAM
+    // more). The peak is logged so a run on the board says how close it came.
+    LOG_INFO("state: {}", panel.state_line());
+    lv_mem_monitor_t mem{};
+    lv_mem_monitor(&mem);
+    LOG_INFO("lvgl pool: peak {} KB of {} KB", mem.max_used / 1024, mem.total_size / 1024);
     return 0;
 }
 

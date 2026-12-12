@@ -14,6 +14,7 @@
 #include "theme.h"
 
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -41,7 +42,10 @@ public:
 
     void build();
     void start();                                  // first snapshot
-    bool key(uint32_t key, bool long_pressed);     // true when handled
+    // true when handled. `repeat` is a held key's autorepeat: it moves through
+    // lists and long pages and erases text, and is ignored everywhere else, so
+    // a held Y or Enter is still one decision.
+    bool key(uint32_t key, bool long_pressed, bool repeat = false);
     void tick();                                   // every ~20 ms
 
     bool quit_requested() const { return quit_; }
@@ -53,6 +57,10 @@ public:
     // question to the bridge (a run in progress does not count).
     bool busy() const;
     bool loaded() const { return snapshot_loaded_; }
+    // Where the panel is, in one line, for the flow tests (tests/flows.sh):
+    // which screen, which plan is held, how the last run ended.
+    std::string state_line() const;
+    bool run_unproven() const;
 
     void open_page(Page p);
     void open_detail();   // the selected adapter
@@ -63,6 +71,7 @@ private:
 
     // bridge
     std::vector<std::string> args_for(RunKind kind) const;
+    std::vector<std::string> run_args() const;
     void query(const std::string& tag, std::vector<std::string> args);
     void poll_jobs();
     void on_query_done(Job& job);
@@ -96,6 +105,9 @@ private:
     void draw_result(lv_obj_t* col);
     lv_obj_t* scroll_column(lv_obj_t* parent, int y, int h);
     void draw_scroll_hint();
+    bool scrolls() const;
+    void draw_chain(lv_obj_t* col, const core::Assessment& as);
+    const char* detail_primary() const;
     void scroll(int dy);
     const core::Adapter* selected() const;
 
@@ -112,6 +124,7 @@ private:
     lv_obj_t* scroller_ = nullptr;   // the scrollable column of the current view, if any
     lv_obj_t* scroll_track_ = nullptr;
     std::string view_key_;
+    std::chrono::steady_clock::time_point view_since_{};   // when this view was first drawn
     int32_t scroll_y_ = 0;
     bool dirty_ = true;
     std::chrono::steady_clock::time_point last_draw_{};
@@ -138,6 +151,7 @@ private:
     RunKind run_kind_ = RunKind::Install;
     std::string run_target_;
     core::Plan plan_;
+    std::vector<std::string> plan_args_;   // the plan question whose answer is wanted
     std::string loading_text_;
     std::string password_;
     std::string disclosure_;
@@ -156,7 +170,7 @@ private:
     } run_;
 
     std::unique_ptr<Job> query_;
-    std::unique_ptr<Job> pending_;
+    std::deque<std::unique_ptr<Job>> queue_;   // questions waiting their turn, one per kind
     std::unique_ptr<core::Proc> run_proc_;
 
     // hotplug

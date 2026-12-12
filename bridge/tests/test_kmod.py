@@ -121,5 +121,53 @@ class Firmware(unittest.TestCase):
         self.assertEqual(kmod.Firmware(["a", "b"], ["a"]).missing, ["b"])
 
 
+
+class WhatTheKernelDidWithIt(unittest.TestCase):
+    # The device's own lines, 2026-12-12.
+    LOG = """\
+[  726.778019] mt7921u 1-1.3:1.3: probe with driver mt7921u failed with error -110
+[ 1332.340673] usb 1-1.3: USB disconnect, device number 10
+[ 1353.487617] Bluetooth: hci1: Failed to write uhw reg(-71)
+[ 1353.494167] mt7921u 1-1.2:1.3: probe with driver mt7921u failed with error -71
+[ 1400.000000] rtw88_8812au: probe of 1-1.4:1.0 failed with error -22
+"""
+
+    def test_the_last_error_for_this_device_and_this_driver(self):
+        self.assertEqual(kmod.probe_error("/sys/devices/x/1-1.3", "mt7921u", self.LOG), -110)
+        self.assertEqual(kmod.probe_error("/sys/devices/x/1-1.2", "mt7921u", self.LOG), -71)
+
+    def test_the_older_wording_is_read_too(self):
+        self.assertEqual(kmod.probe_error("/sys/devices/x/1-1.4", "rtw88_8812au", self.LOG), -22)
+
+    def test_another_port_or_another_driver_is_not_this_one(self):
+        self.assertIsNone(kmod.probe_error("/sys/devices/x/1-1", "mt7921u", self.LOG))
+        self.assertIsNone(kmod.probe_error("/sys/devices/x/1-1.3", "btusb", self.LOG))
+        self.assertIsNone(kmod.probe_error("/sys/devices/x/1-1.31", "mt7921u", self.LOG))
+        self.assertIsNone(kmod.probe_error("", "mt7921u", self.LOG))
+        self.assertIsNone(kmod.probe_error("/sys/devices/x/1-1.3", "bad name; rm", self.LOG))
+
+    def test_bound_drivers_reads_the_interfaces(self):
+        d = tempfile.mkdtemp()
+        dev = os.path.join(d, "1-1.3")
+        os.makedirs(os.path.join(dev, "1-1.3:1.0"))
+        os.makedirs(os.path.join(dev, "1-1.3:1.3"))
+        os.makedirs(os.path.join(d, "drivers", "btusb"))
+        os.makedirs(os.path.join(d, "drivers", "mt7921u"))
+        self.assertEqual(kmod.bound_drivers(dev), set())
+        os.symlink(os.path.join(d, "drivers", "btusb"), os.path.join(dev, "1-1.3:1.0", "driver"))
+        self.assertEqual(kmod.bound_drivers(dev), {"btusb"})
+        os.symlink(os.path.join(d, "drivers", "mt7921u"), os.path.join(dev, "1-1.3:1.3", "driver"))
+        self.assertEqual(kmod.bound_drivers(dev), {"btusb", "mt7921u"})
+        self.assertEqual(kmod.bound_drivers(""), set())
+        self.assertEqual(kmod.bound_drivers(os.path.join(d, "gone")), set())
+
+    def test_module_loaded_reads_sys_module(self):
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "module", "rtw88_8812au"))
+        self.assertTrue(kmod.module_loaded("rtw88-8812au", d))     # dashes and underscores are one name
+        self.assertFalse(kmod.module_loaded("mt7921u", d))
+        self.assertFalse(kmod.module_loaded("../module", d))
+
+
 if __name__ == "__main__":
     unittest.main()

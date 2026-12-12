@@ -35,6 +35,8 @@ KeyReleaseListener key_release_listener = nullptr;
 void* key_release_listener_user_data = nullptr;
 GlobalKeyListener global_key_listener = nullptr;
 void* global_key_listener_user_data = nullptr;
+KeyRepeatListener key_repeat_listener = nullptr;
+void* key_repeat_listener_user_data = nullptr;
 
 constexpr uint32_t kLongPressMs = 700;
 
@@ -141,7 +143,14 @@ void route_key_state(uint32_t key, bool pressed) {
             dispatch_nav_key(key);
         }
     }
-    else if (!pressed && last_key_pressed && pressed_key == key) {
+    // A release counts whenever it is the release of the key being held,
+    // whatever happened in between. It used to need last_key_pressed as well:
+    // hold Space, press Esc, let go of Space, let go of Esc, and the Space
+    // release cleared last_key_pressed, the Esc release was ignored, the
+    // long-press timer kept running, and 700 ms later it sent a long-press Esc
+    // for a key nobody was holding -- which, armed, exits the app. (Found on
+    // the device in the P4wnP1 panel, which shares this router.)
+    else if (!pressed && pressed_key == key) {
         if (key_release_listener) {
             key_release_listener(key, describe_key(key), key_release_listener_user_data);
         }
@@ -232,7 +241,14 @@ void evdev_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
             continue;
         }
         if (input.value == 2) {
-            continue;  // autorepeat: one press is one press
+            // Autorepeat never becomes a second press. The listener hears
+            // which key is held and repeats only what should repeat (moving
+            // and erasing); a held Y or Enter stays one decision.
+            const uint32_t held = keypad->held[input.code];
+            if (held && key_repeat_listener) {
+                key_repeat_listener(held, key_repeat_listener_user_data);
+            }
+            continue;
         }
 
         uint32_t key = 0;
@@ -406,6 +422,18 @@ void clear_global_key_listener(GlobalKeyListener listener, void* user_data) {
     if (global_key_listener == listener && global_key_listener_user_data == user_data) {
         global_key_listener = nullptr;
         global_key_listener_user_data = nullptr;
+    }
+}
+
+void set_key_repeat_listener(KeyRepeatListener listener, void* user_data) {
+    key_repeat_listener = listener;
+    key_repeat_listener_user_data = user_data;
+}
+
+void clear_key_repeat_listener(KeyRepeatListener listener, void* user_data) {
+    if (key_repeat_listener == listener && key_repeat_listener_user_data == user_data) {
+        key_repeat_listener = nullptr;
+        key_repeat_listener_user_data = nullptr;
     }
 }
 

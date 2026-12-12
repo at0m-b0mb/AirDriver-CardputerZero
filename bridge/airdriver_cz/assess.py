@@ -53,11 +53,19 @@ class AdapterFacts:
     proof: Optional[Proof] = None
     kernel_source: str = "modules.alias"             # | "reference"
     kernel: str = ""
+    # What the kernel has already done with this adapter, read from sysfs.
+    # udev loads the matching module the moment an adapter is plugged in, so
+    # "the driver is in the kernel" is rarely the whole story by the time
+    # anyone looks: the module may be loaded and have failed to start it.
+    module_loaded: bool = False     # the in-kernel driver's module is loaded
+    driver_bound: bool = False      # ...and is bound to this device right now
+    probe_error: Optional[int] = None   # the kernel's last probe error, if readable
 
 
 @dataclass
 class Assessment:
-    verdict: str          # working | load | firmware | build | contested | unsupported
+    verdict: str          # working | starting | failing | load | firmware | build |
+                          # contested | unsupported
     headline: str         # short, for the adapter list
     detail: str           # one or two sentences, for the detail view
     driver: str = ""      # the module that is bound, or would be
@@ -90,6 +98,25 @@ def kernel_driver(f: AdapterFacts) -> str:
     return (exact or wireless)[0].module
 
 
+# Errors a USB driver's probe ends with when the device itself went quiet or
+# the link dropped: nothing a different driver or a reinstall can change.
+_LINK_ERRORS = {-110: "it stopped answering (timed out)",
+                -71: "the USB link returned errors",
+                -32: "it refused the driver's requests",
+                -19: "it dropped off the bus while starting",
+                -5: "the USB link returned errors"}
+
+
+def probe_reason(err: Optional[int]) -> str:
+    if err is None:
+        return "it did not start"
+    if err in _LINK_ERRORS:
+        return f"{_LINK_ERRORS[err]}, error {err}"
+    if err == -2:
+        return "a file the driver needs is missing, error -2"
+    return f"it did not start, error {err}"
+
+
 def assess(f: AdapterFacts) -> Assessment:
     chip = f.chipset
     kdrv = kernel_driver(f)
@@ -112,6 +139,23 @@ def assess(f: AdapterFacts) -> Assessment:
                            f"{kdrv} is in this kernel, but none of the firmware it asks "
                            f"for is installed ({', '.join(f.firmware.wanted[:2])}).",
                            driver=kdrv, driver_source="in-kernel", can_install=True)
+        elif f.module_loaded and f.driver_bound:
+            # Bound, no interface yet: the driver is still bringing the chip
+            # up (firmware upload takes seconds; a failing one takes minutes).
+            a = Assessment("starting", "Driver is starting it",
+                           f"{kdrv} is loaded and is starting this adapter; no "
+                           "interface yet. If it stays like this, the adapter is "
+                           "not answering the driver.",
+                           driver=kdrv, driver_source="in-kernel")
+        elif f.module_loaded:
+            # Loaded and not bound: the kernel already tried this driver on
+            # this adapter and it did not start. Loading it again changes
+            # nothing, so install is not offered.
+            a = Assessment("failing", "Driver cannot start it",
+                           f"{kdrv} is already loaded, and the kernel already "
+                           f"tried it on this adapter: {probe_reason(f.probe_error)}. "
+                           "Installing would change nothing.",
+                           driver=kdrv, driver_source="in-kernel")
         else:
             a = Assessment("load", "Driver in kernel",
                            f"This kernel has {kdrv}, which binds to {f.usb_id}. "
@@ -134,7 +178,7 @@ def assess(f: AdapterFacts) -> Assessment:
     # does not list the in-kernel driver for this chip at all.
     # A bound driver that is not the in-kernel one is already the out-of-tree
     # driver, so there is nothing better to build.
-    if oot and a.verdict in ("working", "load", "firmware"):
+    if oot and a.verdict in ("working", "load", "firmware", "failing"):
         native_known = bool(chip.kernel_native) and norm(chip.kernel_native.module) == norm(a.driver)
         a.can_build = ((bool(chip.prefer_out_of_tree) and native_known)
                        or (not native_known and a.verdict != "working"))
@@ -160,6 +204,8 @@ def _stages(f: AdapterFacts, a: Assessment) -> list[Stage]:
 
     drv = {"working": (PROVEN, a.driver),
            "load": (CLAIMED, f"{a.driver} in kernel"),
+           "starting": (CLAIMED, f"{a.driver} starting"),
+           "failing": (NO, f"{a.driver} did not start"),
            "firmware": (CLAIMED, f"{a.driver}, no firmware"),
            "build": (PENDING, "needs building"),
            "contested": (UNKNOWN, "kernel's choice"),
@@ -196,6 +242,13 @@ def _stages(f: AdapterFacts, a: Assessment) -> list[Stage]:
 def _cautions(f: AdapterFacts, a: Assessment) -> list[str]:
     chip = f.chipset
     out = []
+    if a.verdict == "failing" and (f.probe_error is None or f.probe_error in _LINK_ERRORS):
+        out.append("An adapter that goes quiet while its driver starts it is usually "
+                   "short of power. Try it through a powered USB hub; if it starts "
+                   "there, the USB-A port cannot supply what it draws.")
+    if a.verdict == "failing":
+        out.append("Unplug it and plug it back in to make the kernel try again. "
+                   "This list updates by itself.")
     if chip and chip.id in HIGH_DRAW:
         out.append("High-draw adapter. The Cardputer Zero's USB-A port is unmeasured "
                    "under this load; if it drops out, use a powered hub.")

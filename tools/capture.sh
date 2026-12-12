@@ -11,6 +11,10 @@ BIN=./build/darwin-arm64/Debug/airdriver-cz
 # name | page | keys | extra env
 SHOTS=(
   "adapters|adapters||"
+  "adapters-switch|adapters||AIRDRIVER_CZ_DEMO_PORT=off"
+  "adapters-empty|adapters||AIRDRIVER_CZ_DEMO_PORT=empty"
+  "adapters-failing|adapters||AIRDRIVER_CZ_DEMO_FAILING=1"
+  "detail-failing|adapters|enter|AIRDRIVER_CZ_DEMO_FAILING=1"
   "detail|adapters|down,enter|"
   "detail-scrolled|adapters|down,enter,down,down,down|"
   "review-build|adapters|down,enter,b|"

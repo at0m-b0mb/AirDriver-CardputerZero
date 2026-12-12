@@ -17,6 +17,8 @@ Three things are different on a Cardputer Zero, and they all live here.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -65,6 +67,24 @@ class Guarded:
     def runnable(self) -> bool:
         return not self.refusals and any(s.kind != "note" for s in self.plan.steps)
 
+    @property
+    def digest(self) -> str:
+        """Sixteen hex digits that name exactly what this plan would execute.
+
+        The panel shows a plan, the person approves it, and only then is the
+        run started -- which works the plan out again, as root, from the
+        system as it is by then. The digest ties the two together: the run is
+        given the digest of the plan that was on screen and refuses if its own
+        differs. It covers what runs (every step's command, file and content,
+        in order), not the wording around it.
+        """
+        h = hashlib.sha256()
+        h.update(self.plan.method.encode())
+        for s in self.plan.steps:
+            h.update(json.dumps([s.kind, s.shell or "", s.path or "", s.content or "",
+                                 bool(s.privileged), bool(s.optional)]).encode())
+        return h.hexdigest()[:16]
+
     def to_json(self) -> dict:
         p = self.plan
         steps = []
@@ -83,7 +103,7 @@ class Guarded:
             "needs_reboot": p.needs_reboot, "warnings": list(p.warnings),
             "refusals": list(self.refusals), "risks": list(self.risks),
             "runnable": self.runnable, "step_timeout_min": self.step_timeout // 60,
-            "steps": steps,
+            "digest": self.digest, "steps": steps,
         }
 
 
@@ -114,8 +134,61 @@ def touched_modules(plan: InstallPlan) -> set[str]:
     return out
 
 
+_IFACE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+
+# The engine's three bring-up steps, by the command each runs. They were
+# written for a desktop, where every radio is fair game: "rfkill unblock all",
+# "ip link set <every wireless interface> up", "nmcli radio wifi on". On this
+# board one of those radios is the device's own network (and its Bluetooth),
+# which this app promises not to touch. So each is replaced by a version that
+# does the same for every interface EXCEPT the board's own, and that prints
+# no hardware address.
+_SPARE = {
+    "rfkill unblock all": (
+        "skip=\" $(for i in {own}; do cat /sys/class/net/$i/phy80211/name 2>/dev/null; done | tr '\\n' ' ')\"; "
+        "for r in /sys/class/rfkill/rfkill*; do [ -e \"$r/type\" ] || continue; "
+        "[ \"$(cat \"$r/type\")\" = wlan ] || continue; n=$(cat \"$r/name\"); "
+        "case \"$skip\" in *\" $n \"*) continue;; esac; "
+        "echo \"[airdriver] rfkill unblock $n\"; rfkill unblock \"${{r##*rfkill}}\" 2>/dev/null || true; done"),
+    "ip link set": (
+        "found=0; for d in /sys/class/net/*/wireless; do [ -e \"$d\" ] || continue; "
+        "i=$(basename \"$(dirname \"$d\")\"); case \" {own} \" in *\" $i \"*) continue;; esac; "
+        "echo \"[airdriver] ip link set $i up\"; ip link set \"$i\" up 2>/dev/null && found=1; done; "
+        "[ \"$found\" = 1 ] || echo \"[airdriver] the adapter has no interface yet\""),
+    "nmcli radio wifi on": (
+        "command -v nmcli >/dev/null 2>&1 || exit 0; "
+        "for d in /sys/class/net/*/wireless; do [ -e \"$d\" ] || continue; "
+        "i=$(basename \"$(dirname \"$d\")\"); case \" {own} \" in *\" $i \"*) continue;; esac; "
+        "echo \"[airdriver] nmcli device set $i managed yes\"; "
+        "nmcli device set \"$i\" managed yes 2>/dev/null || true; done"),
+}
+
+
+def spare_onboard(plan: InstallPlan, device: Device) -> None:
+    """Rewrite the bring-up steps so they leave the board's own radio alone."""
+    own = " ".join(o.name for o in device.onboard if _IFACE.match(o.name or ""))
+    for s in plan.steps:
+        if s.kind != "cmd" or not s.shell:
+            continue
+        for mark, script in _SPARE.items():
+            if mark in s.shell:
+                s.shell = script.format(own=own)
+                break
+
+
+def touches_every_radio(plan: InstallPlan) -> list:
+    """Commands that act on all radios at once. None may survive spare_onboard."""
+    bad = ("rfkill unblock all", "nmcli radio wifi", "nmcli radio all", "nmcli networking")
+    return [s.title for s in plan.steps if s.shell and any(b in s.shell for b in bad)]
+
+
 def guard(plan: InstallPlan, device: Device, *, build: bool = False) -> Guarded:
+    spare_onboard(plan, device)
     g = Guarded(plan=plan)
+    left = touches_every_radio(plan)
+    if left:
+        g.refusals.append("This plan has a step that acts on every radio at once ("
+                          + "; ".join(left) + "), the board's own included. Refused.")
     onboard = device.onboard_modules()
     hit = sorted(touched_modules(plan) & onboard)
     if hit:

@@ -29,6 +29,7 @@ int main() {
     CHECK_EQ(s.device.onboard.size(), size_t(1));
     CHECK_EQ(s.device.onboard[0].driver, std::string("brcmfmac"));
     CHECK(!s.device.build_risks.empty());
+    CHECK(s.device.usb_a_on.has_value() && *s.device.usb_a_on);
     CHECK_EQ(s.adapters.size(), size_t(3));
     const Adapter& ar = s.adapters[0];
     CHECK_EQ(ar.usb_id, std::string("0cf3:9271"));
@@ -48,6 +49,7 @@ int main() {
     CHECK(p.ok && p.runnable);
     CHECK_EQ(p.method, std::string("apt"));
     CHECK_EQ(p.step_timeout_min, 240);
+    CHECK_EQ(p.digest.size(), size_t(16));   // handed back to `run --expect`
     CHECK(p.needs_reboot);
     CHECK_EQ(p.risks.size(), size_t(2));
     CHECK(p.steps.size() >= 2 && p.steps[0].optional && p.steps[1].privileged);
@@ -105,5 +107,12 @@ int main() {
     CHECK_EQ(weird.adapters.size(), size_t(1));
     CHECK_EQ(weird.adapters[0].usb_id, std::string(""));
     CHECK(!weird.device.mem_total_mb.has_value());
+    // The switch page shows only on a plain false: absent or a wrong type is
+    // "not known", and the ordinary empty page is the safe thing to show.
+    CHECK(!weird.device.usb_a_on.has_value());
+    Snapshot off = parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_a_on":false}})");
+    CHECK(off.ok && off.device.usb_a_on.has_value() && !*off.device.usb_a_on);
+    CHECK(!parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_a_on":"no"}})").device.usb_a_on.has_value());
+    CHECK(!parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_a_on":null}})").device.usb_a_on.has_value());
     return finish("model");
 }

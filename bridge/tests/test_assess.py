@@ -144,5 +144,58 @@ class Cautions(unittest.TestCase):
                          ["seen", "known", "driver", "iface", "monitor", "inject"])
 
 
+
+class TheKernelAlreadyTried(unittest.TestCase):
+    """udev loads the driver at plug-in, so by the time anyone looks, "the
+    driver is in the kernel" may mean "it is loaded and could not start this
+    adapter". Seen on the device 2026-12-12 with an MT7921AU: install was
+    offered, ran, changed nothing, and the result said Done."""
+
+    CLAIMS = [Claim("mt7921u", True, True)]
+
+    def test_loaded_but_not_bound_is_failing_and_install_is_not_offered(self):
+        a = A.assess(facts("0e8d:7961", "mt7921au", claims=self.CLAIMS,
+                           module_loaded=True, driver_bound=False, probe_error=-110))
+        self.assertEqual(a.verdict, "failing")
+        self.assertFalse(a.can_install)
+        self.assertIn("already", a.detail)
+        self.assertIn("-110", a.detail)
+        self.assertIn("change nothing", a.detail)
+        self.assertEqual(stage(a, "driver").state, A.NO)
+        self.assertTrue(any("powered" in c for c in a.cautions))
+
+    def test_failing_without_a_readable_log_still_says_so(self):
+        a = A.assess(facts("0e8d:7961", "mt7921au", claims=self.CLAIMS, module_loaded=True))
+        self.assertEqual(a.verdict, "failing")
+        self.assertIn("did not start", a.detail)
+
+    def test_a_missing_file_is_not_blamed_on_power(self):
+        a = A.assess(facts("0e8d:7961", "mt7921au", claims=self.CLAIMS,
+                           module_loaded=True, probe_error=-2))
+        self.assertEqual(a.verdict, "failing")
+        self.assertFalse(any("powered" in c for c in a.cautions))
+
+    def test_bound_with_no_interface_is_starting(self):
+        a = A.assess(facts("0e8d:7961", "mt7921au", claims=self.CLAIMS,
+                           module_loaded=True, driver_bound=True))
+        self.assertEqual(a.verdict, "starting")
+        self.assertFalse(a.can_install)
+
+    def test_module_not_loaded_is_still_load(self):
+        a = A.assess(facts("0e8d:7961", "mt7921au", claims=self.CLAIMS))
+        self.assertEqual(a.verdict, "load")
+        self.assertTrue(a.can_install)
+
+    def test_an_interface_wins_over_everything(self):
+        a = A.assess(facts("0e8d:7961", "mt7921au", claims=self.CLAIMS, iface_name="wlan1",
+                           iface_driver="mt7921u", module_loaded=True, driver_bound=True))
+        self.assertEqual(a.verdict, "working")
+
+    def test_missing_firmware_is_named_before_failing(self):
+        a = A.assess(facts("0cf3:9271", "ar9271", claims=[Claim("ath9k_htc", True, True)],
+                           firmware=Firmware(["htc_9271-1.4.0.fw"], []), module_loaded=True))
+        self.assertEqual(a.verdict, "firmware")
+
+
 if __name__ == "__main__":
     unittest.main()

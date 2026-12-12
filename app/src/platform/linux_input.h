@@ -28,6 +28,11 @@ void unregister_nav_button(size_t index, lv_obj_t* button);
 void set_key_release_listener(KeyReleaseListener listener, void* user_data);
 void clear_key_release_listener(KeyReleaseListener listener, void* user_data);
 void set_global_key_listener(GlobalKeyListener listener, void* user_data);
+// A held key's autorepeat, as the key it was when it went down. The listener
+// decides which keys repeat; the board's keyboard only reports that one is held.
+using KeyRepeatListener = void (*)(uint32_t key, void* user_data);
+void set_key_repeat_listener(KeyRepeatListener listener, void* user_data);
+void clear_key_repeat_listener(KeyRepeatListener listener, void* user_data);
 void clear_global_key_listener(GlobalKeyListener listener, void* user_data);
 const char* describe_key(uint32_t key);
 

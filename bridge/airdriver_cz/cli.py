@@ -11,7 +11,9 @@ the person has seen the plan and confirmed it.
     bridge lookup <vid:pid | text>      what AirDriver and this kernel know
     bridge plan install <vid:pid> [--build]
     bridge plan tools | rebuild | remove <chipset>
-    bridge run  <same as plan>          (root) executes, streaming events
+    bridge run  <same as plan> [--expect <digest>]
+                                        (root) executes, streaming events; with
+                                        --expect, only the plan that was reviewed
     bridge radio <vid:pid>              (root) prove monitor + injection
     bridge drivers                      DKMS drivers and their kernels
 """
@@ -40,8 +42,15 @@ CHIPSET_ID = re.compile(r"^[a-z0-9_.-]{2,40}$")
 STEP_HEADER = re.compile(r"^\[(\d+)/(\d+)\]\s+(.*)$")
 
 
-class Stopped(Exception):
-    """The panel asked the run to stop (SIGTERM, relayed by sudo)."""
+class Stopped(BaseException):
+    """The panel asked the run to stop (SIGTERM, relayed by sudo).
+
+    A BaseException on purpose, like KeyboardInterrupt. The engine's executor
+    wraps every step in ``except Exception`` so that a failing optional step
+    does not end a run; as an Exception, a stop that landed in an optional
+    step was logged as that step's failure and the run carried on, with
+    SIGTERM by then ignored, so it could not be stopped a second time either.
+    """
 
 
 def _on_term(signum, frame):  # noqa: ARG001 - signal handler signature
@@ -71,6 +80,41 @@ def _emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+_MAC = re.compile(r"(?i)\b[0-9a-f]{2}(?::[0-9a-f]{2}){5}\b")
+
+
+def mask_addresses(text: str) -> str:
+    """Hardware addresses out of anything shown or logged: a screen can be
+    photographed and a log pasted, and neither needs to identify the radio."""
+    return _MAC.sub("xx:xx:xx:xx:xx:xx", text)
+
+
+_CLI_HINT = re.compile(r",?\s*(?:and|then)?\s*run:?\s+airdriver\s+[\w-]+\.?", re.I)
+
+
+def device_words(messages, device) -> list:
+    """The engine's health notes, as they should read on this device.
+
+    They were written for the desktop tool: they send people to an
+    `airdriver` command this device does not have, and to "a different USB
+    port" on a board that has one. Same facts, this device's words.
+    """
+    out = []
+    for m in messages:
+        if not m.strip():
+            continue
+        m = mask_addresses(m)
+        if "airdriver " in m:
+            m = _CLI_HINT.sub("", m).rstrip(" ,;:")
+            m = (m + ". The list updates by itself.") if m else ""
+        if device.is_cardputer_zero and "different USB port" in m:
+            m = ("If it still doesn't show, try it through a powered USB hub: "
+                 "the USB-A port may not supply what the adapter draws.")
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
 def _demo() -> bool:
     # The same boundary AirDriver uses: demo data only where there is no sysfs.
     return not detector.have_sysfs()
@@ -88,6 +132,8 @@ class World:
         self.device = D.demo() if self.demo else D.gather(check_internet=check_internet)
         self.table = kmod.load_reference() if self.demo else kmod.load(self.device.kernel)
         self.adapters = detector.detect(self.db)
+        if self.demo and os.environ.get(D.DEMO_PORT_ENV) in ("off", "empty"):
+            self.adapters = []       # simulator: the empty Adapters page
         self.proofs = proofs.load()
         if self.demo:
             self.sysinfo = SystemInfo(os="Linux (demo)", is_linux=False, distro_id="debian",
@@ -118,6 +164,15 @@ class World:
             kdrv = A.kernel_driver(f)
             if kdrv:
                 f.firmware = kmod.firmware_for(kdrv)
+                # What the kernel has already done with it: udev loads the
+                # module at plug-in, so "in the kernel" is not the whole story.
+                f.module_loaded = kmod.module_loaded(kdrv)
+                f.driver_bound = kmod.norm(kdrv) in kmod.bound_drivers(a.sysfs_path)
+                if f.module_loaded and not f.driver_bound:
+                    f.probe_error = kmod.probe_error(a.sysfs_path, kdrv)
+        elif self.demo and os.environ.get("AIRDRIVER_CZ_DEMO_FAILING") and A.kernel_driver(f):
+            # Simulator only: show an adapter whose driver loaded and gave up.
+            f.module_loaded, f.driver_bound, f.probe_error = True, False, -110
         return f
 
     def find(self, usb_id: str):
@@ -158,7 +213,8 @@ def _adapter_json(w: World, a) -> dict:
 
 
 def _rank(a_json: dict) -> tuple:
-    order = {"working": 0, "load": 1, "firmware": 2, "build": 3, "contested": 4, "unsupported": 5}
+    order = {"working": 0, "starting": 1, "load": 2, "firmware": 3, "build": 4,
+             "contested": 5, "failing": 6, "unsupported": 7}
     chip = a_json["chipset"] or {}
     q = {"excellent": 0, "good": 1, "fair": 2, "poor": 3}.get(chip.get("injection_quality") or "", 4)
     return (order.get(a_json["assessment"]["verdict"], 9), q, a_json["usb_id"])
@@ -279,6 +335,15 @@ def cmd_run(args) -> int:
         return 2
     plan = g.plan
     n = len(plan.steps)
+    expect = getattr(args, "expect", None)
+    if expect and expect != g.digest:
+        # The system changed between the review and the run (firmware arrived,
+        # a driver bound, the adapter was swapped): what would run now is not
+        # what was approved. Nothing has been executed yet, and nothing is.
+        _emit({"t": "end", "ok": False, "refused": True, "code": "plan_changed",
+               "message": "The plan changed after you reviewed it, so nothing was run. "
+                          "Open the adapter again and review the new plan."})
+        return 4
     _emit({"t": "begin", "kind": args.kind, "summary": plan.summary, "steps": n,
            "demo": w.demo, "warnings": plan.warnings, "risks": g.risks})
     if not g.runnable:
@@ -297,7 +362,7 @@ def cmd_run(args) -> int:
                     _emit({"t": "step", "i": int(m.group(1)), "n": int(m.group(2)),
                            "title": m.group(3)})
                 elif line.strip():
-                    _emit({"t": "log", "s": line.rstrip()[:240]})
+                    _emit({"t": "log", "s": mask_addresses(line.rstrip())[:240]})
         ok = Executor(w.sysinfo, dry_run=False, step_timeout=g.step_timeout).run(plan, log=log)
 
     end = {"t": "end", "ok": ok, "kind": args.kind, "needs_reboot": plan.needs_reboot}
@@ -314,7 +379,7 @@ def cmd_run(args) -> int:
                 h = verify.check(a.chipset, w2.sysinfo, usb_id=a.usb_id)
                 end["health"] = {"verdict": h.verdict, "interface": h.interface,
                                  "module": h.loaded_module,
-                                 "messages": [m for m in h.messages if m.strip()][:6]}
+                                 "messages": device_words(h.messages, w2.device)[:6]}
         else:
             end["verdict"] = "gone"
             end["message"] = "The adapter is no longer plugged in."
@@ -411,6 +476,9 @@ def main(argv: Optional[list] = None) -> int:
         p.add_argument("target", nargs="?")
         p.add_argument("--build", action="store_true",
                        help="build the out-of-tree driver even if the kernel has one")
+        if name == "run":
+            p.add_argument("--expect", metavar="DIGEST",
+                           help="run only if the plan still has this digest (from 'plan')")
         p.set_defaults(fn=fn)
     p = sub.add_parser("radio")
     p.add_argument("usb_id")

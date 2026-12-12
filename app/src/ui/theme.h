@@ -15,13 +15,13 @@ constexpr int kScreenWidth = 320;
 constexpr int kScreenHeight = 170;
 
 constexpr int kHeaderHeight = 22;
-constexpr int kFooterHeight = 16;
+constexpr int kFooterHeight = 18;   // room for keys drawn as keycaps
 constexpr int kContentTop = kHeaderHeight;
-constexpr int kContentHeight = kScreenHeight - kHeaderHeight - kFooterHeight;   // 132
+constexpr int kContentHeight = kScreenHeight - kHeaderHeight - kFooterHeight;   // 130
 constexpr int kPad = 8;
-constexpr int kRowHeight = 26;
-constexpr int kRowsVisible = kContentHeight / kRowHeight;   // 5
-static_assert(kRowsVisible == 5, "adapter list geometry changed");
+constexpr int kRowHeight = 32;   // two lines with air between rows
+constexpr int kRowsVisible = kContentHeight / kRowHeight;   // 4
+static_assert(kRowsVisible == 4, "adapter list geometry changed");
 
 } // namespace view
 
@@ -36,12 +36,15 @@ struct Fonts {
     const lv_font_t* mono = LV_FONT_DEFAULT;      // JetBrains Mono 10
     const lv_font_t* mono_md = LV_FONT_DEFAULT;   // JetBrains Mono 11
     const lv_font_t* mono_lg = LV_FONT_DEFAULT;   // JetBrains Mono 13
+    const lv_font_t* serif = LV_FONT_DEFAULT;     // Source Serif 4 Semibold 15
+    const lv_font_t* serif_lg = LV_FONT_DEFAULT;  // Source Serif 4 Semibold 20
 };
 
 struct Colors {
     lv_color_t body, card, bar, button, border;
     lv_color_t text, text2, text_off;
     lv_color_t brass, shine, good, warn, bad;
+    lv_color_t tint_good, tint_brass, tint_warn, tint_bad, tint_plain;
 };
 
 Fonts load_fonts(app::AssetManager& assets);

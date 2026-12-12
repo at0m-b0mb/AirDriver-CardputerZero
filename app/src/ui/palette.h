@@ -40,4 +40,12 @@ constexpr Tone kSuccess {0x2E6F4E, 0x6FBF8F};
 constexpr Tone kWarning {0x8C5D16, 0xE0B457};
 constexpr Tone kError   {0x9B2C2C, 0xE08585};
 
+// Quiet grounds behind a status: the verdict card, the result banner, the
+// chips. Each one carries its own state colour as text, so each is checked.
+constexpr Tone kTintGood  {0xE3EDE5, 0x0D1D15};
+constexpr Tone kTintBrass {0xF2EAD6, 0x1C1608};
+constexpr Tone kTintWarn  {0xF4E6CF, 0x221A08};
+constexpr Tone kTintBad   {0xF5E2DE, 0x260E0C};
+constexpr Tone kTintPlain {0xECE8E0, 0x161616};
+
 } // namespace ui::color

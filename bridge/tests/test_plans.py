@@ -137,6 +137,77 @@ class FirmwarePackages(unittest.TestCase):
         self.assertEqual(plans.firmware_package("unknown/blob.bin"), "")
 
 
+
+class TheBoardsOwnRadioIsLeftAlone(unittest.TestCase):
+    """The engine's bring-up steps unblock, raise and enable every radio. On
+    the device, 2026-12-12, that ran `ip link set wlan0 up` on the board's own
+    interface and printed its hardware address in the run log."""
+
+    def every_plan(self):
+        for uid, chip in (("0cf3:9271", "ar9271"), ("0bda:8812", "rtl8812au"), ("0e8d:7961", "mt7921au")):
+            a = adapter(uid, chip)
+            f = A.AdapterFacts(usb_id=uid, title=uid, chipset=a.chipset,
+                               claims=[Claim(a.chipset.kernel_native.module, True, True)]
+                               if a.chipset.kernel_native else [])
+            yield plans.install_plan(a, A.assess(f), INFO, board())
+            if any(d.method != "kernel_native" for d in a.chipset.drivers):
+                yield plans.install_plan(a, A.assess(f), INFO, board(), build=True)
+
+    def test_no_step_acts_on_every_radio(self):
+        seen = 0
+        for g in self.every_plan():
+            shells = [s.shell for s in g.plan.steps if s.shell]
+            seen += len(shells)
+            for sh in shells:
+                self.assertNotIn("rfkill unblock all", sh)
+                self.assertNotIn("nmcli radio", sh)
+            self.assertEqual(plans.touches_every_radio(g.plan), [])
+        self.assertGreater(seen, 6)
+
+    def test_the_bring_up_steps_skip_the_boards_interface_and_show_no_address(self):
+        for g in self.every_plan():
+            ups = [s.shell for s in g.plan.steps if s.shell and "ip link set" in s.shell]
+            self.assertTrue(ups)
+            for sh in ups:
+                self.assertIn('case " wlan0 " in', sh)
+                self.assertNotIn("ip -brief", sh)      # that line printed the address
+                self.assertNotIn("sudo ", sh)
+
+    def test_a_leftover_all_radios_step_is_refused_not_run(self):
+        plan = InstallPlan(adapter=None, chipset=None, method="kernel_native", summary="x")
+        plan.steps.append(Step(title="radio", shell="nmcli radio all on", privileged=True))
+        g = plans.guard(plan, board())
+        self.assertFalse(g.runnable)
+        self.assertIn("every radio", g.refusals[0])
+
+    def test_the_rewritten_steps_are_valid_shell_and_do_what_they_say(self):
+        import shutil, subprocess, tempfile
+        if not shutil.which("bash"):
+            self.skipTest("no bash")
+        plan = InstallPlan(adapter=None, chipset=None, method="kernel_native", summary="x")
+        from airdriver.core import installer
+        installer._append_bringup(plan)
+        plans.spare_onboard(plan, board())
+        for s in plan.steps:
+            self.assertEqual(subprocess.run(["bash", "-n", "-c", s.shell]).returncode, 0, s.title)
+        # With no onboard interface the list is empty and the shell still parses.
+        plan2 = InstallPlan(adapter=None, chipset=None, method="kernel_native", summary="x")
+        installer._append_bringup(plan2)
+        plans.spare_onboard(plan2, board(onboard=[]))
+        for s in plan2.steps:
+            self.assertEqual(subprocess.run(["bash", "-n", "-c", s.shell]).returncode, 0, s.title)
+        # Run the bring-up against a fake /sys: wlan0 is skipped, wlan1 is raised.
+        d = tempfile.mkdtemp()
+        for i in ("wlan0", "wlan1", "eth0"):
+            os.makedirs(os.path.join(d, i, "wireless") if i != "eth0" else os.path.join(d, i))
+        up = next(s.shell for s in plan.steps if "ip link set" in s.shell)
+        up = up.replace("/sys/class/net", d)
+        out = subprocess.run(["bash", "-c", "ip() { echo RAN ip \"$@\"; }; " + up],
+                             capture_output=True, text=True).stdout
+        self.assertIn("RAN ip link set wlan1 up", out)
+        self.assertNotIn("wlan0", out)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -136,6 +136,10 @@ std::string make_prefix(LogLevel level,
 }
 
 void Logger::init(){
+    // Line-buffered even when stdout is not a terminal. Under systemd stdout
+    // is a pipe to journald, which makes it block-buffered: log lines sat in
+    // a 4 KiB buffer for minutes, and the ones before a crash never arrived.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
 }
 
 void Logger::set_level(LogLevel level) {

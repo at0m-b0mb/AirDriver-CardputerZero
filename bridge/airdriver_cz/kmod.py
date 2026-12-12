@@ -190,6 +190,71 @@ def _run(cmd: list[str], timeout: int = 8) -> tuple[int, str]:
         return 127, ""
 
 
+def module_loaded(module: str, sysfs_root: str = "/sys") -> bool:
+    """Is this module in the running kernel (loaded, or built in)?"""
+    return valid_module(module) and os.path.isdir(os.path.join(sysfs_root, "module", norm(module)))
+
+
+def bound_drivers(sysfs_path: str) -> set:
+    """The drivers bound to a USB device's interfaces (or to a PCI device) now.
+
+    While a driver's probe is running the kernel already shows it as bound;
+    when the probe fails the link goes away. So "module loaded, not bound"
+    means the kernel tried and gave up, and "bound, no interface" means it
+    is still trying.
+    """
+    out = set()
+    if not sysfs_path:
+        return out
+    base = os.path.basename(sysfs_path)
+    places = [sysfs_path]
+    try:
+        places += [os.path.join(sysfs_path, n) for n in os.listdir(sysfs_path)
+                   if n.startswith(base + ":")]
+    except OSError:
+        return out
+    for place in places:
+        link = os.path.join(place, "driver")
+        if os.path.islink(link):
+            out.add(norm(os.path.basename(os.readlink(link))))
+    return out
+
+
+_PROBE_FAIL = (
+    # 6.x: "mt7921u 1-1.3:1.3: probe with driver mt7921u failed with error -110"
+    re.compile(r"\b(?P<dev>[0-9][0-9.:-]*): probe with driver (?P<drv>[\w-]+) failed with error (?P<err>-?\d+)"),
+    # older: "mt7921u: probe of 1-1.3:1.3 failed with error -110"
+    re.compile(r"\b(?P<drv>[\w-]+): probe of (?P<dev>[0-9][0-9.:-]*) failed with error (?P<err>-?\d+)"),
+)
+
+
+def probe_error(sysfs_path: str, module: str, log: Optional[str] = None) -> Optional[int]:
+    """The error the kernel's last failed probe of this device by this module
+    ended with, from the kernel log, or None if there is none to read.
+
+    Read as the user: on this image the kernel log is readable; where it is
+    not, the verdict simply goes without the number.
+    """
+    if not sysfs_path or not valid_module(module):
+        return None
+    if log is None:
+        rc, log = _run(["dmesg"], timeout=4)
+        if rc != 0:
+            return None
+    dev = os.path.basename(sysfs_path)
+    want = norm(module)
+    found = None
+    for line in log.splitlines():
+        if "failed with error" not in line:
+            continue
+        for pat in _PROBE_FAIL:
+            m = pat.search(line)
+            if m and norm(m.group("drv")) == want and \
+                    (m.group("dev") == dev or m.group("dev").startswith(dev + ":")):
+                found = int(m.group("err"))
+    return found
+
+
 FIRMWARE_ROOTS = ("/lib/firmware", "/usr/lib/firmware")
 _FW_NAME = re.compile(r"^[A-Za-z0-9_./+-]{1,120}$")
 
