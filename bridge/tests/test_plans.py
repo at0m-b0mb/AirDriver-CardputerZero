@@ -222,3 +222,129 @@ class CardputerDetection(unittest.TestCase):
             self.assertFalse(device.is_cardputer_zero(root))
             os.makedirs(os.path.join(root, "usr/share/APPLaunch/bin"))
             self.assertTrue(device.is_cardputer_zero(root))
+
+
+class Undo(unittest.TestCase):
+    """The undo plan removes what the ledger holds and nothing else."""
+
+    def setUp(self):
+        from airdriver_cz import ledger as L
+        self.L = L
+        self.led = L.Ledger(packages=["bc", "dkms", "iw"], dkms=["rtl88x2bu/5.13.1"],
+                            modules=["88x2bu", "brcmfmac"],
+                            files=["/etc/modprobe.d/airdriver-blacklist.conf"],
+                            dirs=["/usr/src/rtl88x2bu-5.13.1"],
+                            config={"/etc/modprobe.d/a.conf":
+                                    __import__("base64").b64encode(b"options x y=1\n").decode()})
+
+    def shells(self, g):
+        return "\n".join(s.shell or "" for s in g.plan.steps)
+
+    def test_nothing_added_is_nothing_to_run(self):
+        g = plans.restore_plan(self.L.Ledger(), board())
+        self.assertFalse(g.runnable)
+        self.assertEqual(g.plan.steps[0].kind, "note")
+        self.assertIn("added nothing", g.plan.summary)
+
+    def test_only_an_update_is_nothing_to_run(self):
+        g = plans.restore_plan(self.L.Ledger(upgraded=[["libc6", "1", "2"]]), board())
+        self.assertFalse(g.runnable)
+
+    def test_it_names_what_it_removes(self):
+        g = plans.restore_plan(self.led, board())
+        self.assertTrue(g.runnable, g.refusals)
+        titles = [s.title for s in g.plan.steps]
+        self.assertTrue(any("bc, dkms, iw" in t for t in titles))
+        self.assertIn("Remove the built driver rtl88x2bu/5.13.1", titles)
+        self.assertIn("Delete /etc/modprobe.d/airdriver-blacklist.conf", titles)
+        self.assertIn("Delete /usr/src/rtl88x2bu-5.13.1", titles)
+        self.assertIn("3 packages", g.plan.summary)
+
+    def test_order_drivers_then_packages_then_files(self):
+        g = plans.restore_plan(self.led, board())
+        sh = self.shells(g)
+        self.assertLess(sh.index("modprobe -r"), sh.index("dkms remove"))
+        self.assertLess(sh.index("dkms remove"), sh.index("apt-get purge"))
+        self.assertLess(sh.index("apt-get purge"), sh.index("rm -f --"))
+        self.assertLess(sh.index("rm -rf --"), sh.index("depmod -a"))
+
+    def test_the_boards_own_driver_is_never_unloaded(self):
+        g = plans.restore_plan(self.led, board())
+        self.assertFalse(g.refusals)
+        self.assertNotIn("brcmfmac", self.shells(g))
+        self.assertIn("modprobe -r 88x2bu", self.shells(g))
+
+    def test_modules_the_boards_driver_stands_on_are_protected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as sysfs:
+            for mod, holders in (("brcmfmac", []), ("brcmutil", ["brcmfmac"]),
+                                 ("cfg80211", ["brcmfmac", "mac80211"]), ("mac80211", ["mt76"]),
+                                 ("rfkill", ["cfg80211"])):
+                os.makedirs(os.path.join(sysfs, mod, "holders"))
+                for h in holders:
+                    os.mkdir(os.path.join(sysfs, mod, "holders", h))
+            keep = plans.protected_modules(board(), sysfs)
+        self.assertEqual(keep, {"brcmfmac", "brcmutil", "cfg80211", "rfkill"})
+
+    def test_a_changed_setting_is_written_back(self):
+        g = plans.restore_plan(self.led, board())
+        w = [s for s in g.plan.steps if s.kind == "write"]
+        self.assertEqual(len(w), 1)
+        self.assertEqual((w[0].path, w[0].content), ("/etc/modprobe.d/a.conf", "options x y=1\n"))
+
+    def test_every_delete_names_one_path_in_full(self):
+        g = plans.restore_plan(self.led, board())
+        for line in self.shells(g).splitlines():
+            if line.startswith("rm "):
+                self.assertRegex(line, r"^rm -r?f -- /[A-Za-z0-9._/+-]+$")
+
+    def test_many_files_are_grouped_by_directory(self):
+        self.led.files = [f"/usr/lib/modules/6.18/updates/dkms/m{i}.ko.xz" for i in range(9)]
+        g = plans.restore_plan(self.led, board())
+        titles = [s.title for s in g.plan.steps]
+        self.assertIn("Delete 9 files it created in /usr/lib/modules/6.18/updates/dkms", titles)
+        self.assertEqual(self.shells(g).count("rm -f -- /usr/lib/modules/"), 9)
+
+    def test_what_is_reviewed_is_what_runs(self):
+        a = plans.restore_plan(self.led, board()).digest
+        self.assertEqual(a, plans.restore_plan(self.led, board()).digest)
+        self.led.packages.append("git")
+        self.assertNotEqual(a, plans.restore_plan(self.led, board()).digest)
+
+    def _purge(self, drags):
+        """Run the package step against a stand-in apt-get. `drags` maps a
+        package to something else its removal would take along."""
+        import subprocess
+        import tempfile
+        g = plans.restore_plan(self.L.Ledger(packages=["bc", "dkms", "iw"]), board())
+        shell = [s.shell for s in g.plan.steps if s.shell and "apt-get purge" in s.shell][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "log")
+            fake = os.path.join(tmp, "apt-get")
+            lines = ["#!/bin/bash", 'if [ "$1" = "-s" ]; then shift; shift',
+                     '  for p in "$@"; do echo "Purg $p [1.0]"; case "$p" in']
+            for pkg, other in drags.items():
+                lines.append(f'    {pkg}) echo "Remv {other} [2.0]";;')
+            lines += ["  esac; done; exit 0; fi", f'echo "$@" >> {log}', "exit 0"]
+            open(fake, "w").write("\n".join(lines) + "\n")
+            os.chmod(fake, 0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+            p = subprocess.run(["bash", "-c", shell], capture_output=True, text=True, env=env)
+            ran = open(log).read().splitlines() if os.path.exists(log) else []
+        return p.returncode, p.stdout, ran
+
+    def test_packages_nothing_else_needs_go_in_one_step(self):
+        rc, _out, ran = self._purge({})
+        self.assertEqual(rc, 0)
+        self.assertEqual(ran, ["purge -y bc dkms iw"])
+
+    def test_a_package_something_else_now_needs_is_kept(self):
+        rc, out, ran = self._purge({"dkms": "someone-elses-driver"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(ran, ["purge -y bc", "purge -y iw"])
+        self.assertIn("kept dkms: removing it would also remove someone-elses-driver", out)
+
+    def test_taking_another_of_its_own_along_is_fine(self):
+        rc, _out, ran = self._purge({"dkms": "bc"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(ran, ["purge -y bc dkms iw"])

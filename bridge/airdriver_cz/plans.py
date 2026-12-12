@@ -17,8 +17,10 @@ Three things are different on a Cardputer Zero, and they all live here.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -28,6 +30,7 @@ from airdriver.core import installer, manage
 from airdriver.core.chipset_db import Chipset
 from airdriver.core.installer import InstallPlan, Step
 
+from . import ledger as L
 from .assess import Assessment
 from .device import Device
 from .kmod import norm, valid_module
@@ -182,8 +185,61 @@ def touches_every_radio(plan: InstallPlan) -> list:
     return [s.title for s in plan.steps if s.shell and any(b in s.shell for b in bad)]
 
 
+# The engine's plans are worded for a desktop terminal. On this screen a plan
+# is read by the person about to approve it, so the same steps are named in
+# plain words. Only the wording changes: what runs is untouched, and the
+# digest does not cover titles.
+_TITLES = (
+    (re.compile(r"^Ensure firmware blob '([^']+)' is installed$"), r"Install the firmware it needs (\1)"),
+    (re.compile(r"^Refresh package lists$"), "Refresh the package lists"),
+    (re.compile(r"^Rebuild module dependency map$"), "Update the kernel's module index"),
+    (re.compile(r"^Load driver module '([^']+)'$"), r"Load the driver \1"),
+    (re.compile(r"^Unblock wireless radios \(rfkill\)$"), "Unblock the adapter's radio"),
+    (re.compile(r"^Bring up the wireless interface\(s\)$"), "Bring the adapter's interface up"),
+    (re.compile(r"^Let NetworkManager manage the adapter$"), "Hand the adapter to NetworkManager"),
+    (re.compile(r"^Install '([^']+)' via apt \(auto-compiles from source if unavailable\)$"),
+     r"Install \1, or build it from source if apt has none"),
+    (re.compile(r"^Install apt package '([^']+)'$"), r"Install \1"),
+    (re.compile(r"^Install build prerequisites \((.+)\)$"), r"Install what a build needs: \1"),
+    (re.compile(r"^Build & install DKMS driver from (.+)$"), r"Build and install the driver from \1"),
+    (re.compile(r"^Build & install bundled offline driver \((.+)\)$"),
+     r"Build and install the bundled driver (\1)"),
+    (re.compile(r"^Blacklist conflicting in-kernel modules: (.+)$"),
+     r"Keep the kernel's own driver off it: \1"),
+    (re.compile(r"^Unload conflicting module '([^']+)'$"), r"Unload \1"),
+    (re.compile(r"^Rebuild every registered DKMS module for the running kernel$"),
+     "Rebuild every built driver for this kernel"),
+    (re.compile(r"^Show the resulting DKMS state$"), "Show which built drivers are ready"),
+)
+_METHOD_SUMMARY = {
+    "apt": "Install the packaged out-of-tree driver for {chip}; if apt has none, build it from source.",
+    "dkms_git": "Download the out-of-tree driver for {chip} and build it on this board.",
+    "offline": "Build the bundled out-of-tree driver for {chip} on this board.",
+}
+
+
+def plain_words(plan: InstallPlan) -> None:
+    for s in plan.steps:
+        for pattern, plain in _TITLES:
+            new, n = pattern.subn(plain, s.title)
+            if n:
+                s.title = new
+                break
+    chip = plan.chipset.name if plan.chipset else "this adapter"
+    if plan.method == "kernel_native":
+        module = next((m.group(1) for m in (re.match(r"^Load the driver (\S+)$", s.title)
+                                             for s in plan.steps) if m), "")
+        plan.summary = (f"Load {module}, the driver this kernel already has for {chip}. Nothing is built."
+                        if module else f"Load the driver this kernel already has for {chip}. Nothing is built.")
+    elif plan.method in _METHOD_SUMMARY:
+        plan.summary = _METHOD_SUMMARY[plan.method].format(chip=chip)
+    elif plan.method == "rebuild":
+        plan.summary = "Rebuild the built drivers for the kernel this board is running."
+
+
 def guard(plan: InstallPlan, device: Device, *, build: bool = False) -> Guarded:
     spare_onboard(plan, device)
+    plain_words(plan)
     g = Guarded(plan=plan)
     left = touches_every_radio(plan)
     if left:
@@ -285,6 +341,161 @@ def remove_plan(chip: Chipset, sysinfo, device: Device) -> Guarded:
 
 def rebuild_plan(sysinfo, device: Device) -> Guarded:
     return guard(manage.build_rebuild_plan(sysinfo), device, build=True)
+
+
+# --------------------------------------------------------------------------- #
+# undo: take away everything the ledger says AirDriver added                   #
+# --------------------------------------------------------------------------- #
+def protected_modules(device: Device, sysfs: str = "/sys/module") -> set:
+    """The board's own driver and every module it stands on. Undo never tries
+    to unload these, even if a run happened to be the one that loaded them."""
+    keep = set(device.onboard_modules())
+    grew = True
+    while grew:
+        grew = False
+        try:
+            names = os.listdir(sysfs)
+        except OSError:
+            break
+        for name in names:
+            if name in keep:
+                continue
+            try:
+                holders = set(os.listdir(os.path.join(sysfs, name, "holders")))
+            except OSError:
+                continue
+            if holders & keep:
+                keep.add(name)
+                grew = True
+    return keep
+
+
+_PURGE = r"""set -e
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+# What else apt would take with them. Anything not in this list was not
+# installed by AirDriver, so a removal that needs it is not done.
+others() {
+  apt-get -s purge "$@" 2>/dev/null | awk '$1=="Remv"||$1=="Purg"{print $2}' \
+    | sed 's/:.*//' | sort -u | grep -vxF __EACH__ || true
+}
+EXTRA="$(others __ALL__)"
+if [ -z "$EXTRA" ]; then
+  apt-get purge -y __ALL__
+else
+  echo "[airdriver] other software now uses some of these; removing them one at a time"
+  for p in __ALL__; do
+    E="$(others "$p")"
+    if [ -z "$E" ]; then
+      apt-get purge -y "$p" || echo "[airdriver] could not remove $p"
+    else
+      echo "[airdriver] kept $p: removing it would also remove $(echo $E)"
+    fi
+  done
+fi
+echo "[airdriver] package removal finished"
+"""
+
+
+def _counted(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def restore_plan(led: "L.Ledger", device: Device) -> Guarded:
+    """Remove what the ledger holds: exactly that, in the order that leaves
+    nothing half removed. `led` is what is still on the system."""
+    q = shlex.quote
+    plan = InstallPlan(adapter=None, chipset=None, method="restore",
+                       summary="Remove everything AirDriver added to this system.",
+                       needs_reboot=False)
+    keep = protected_modules(device)
+    modules = [m for m in led.modules if valid_module(m) and norm(m) not in keep]
+    if not (led.lasting() or modules):
+        plan.summary = "AirDriver has added nothing to this system."
+        plan.steps.append(Step(title="Nothing to remove", kind="note"))
+        return guard(plan, device)
+
+    parts = []
+    if led.packages:
+        parts.append(_counted(len(led.packages), "package", "packages"))
+    if led.dkms:
+        parts.append(_counted(len(led.dkms), "built driver", "built drivers"))
+    n_files = len(led.files) + len(led.dirs)
+    if n_files:
+        parts.append(_counted(n_files, "file", "files"))
+    if led.config:
+        parts.append(_counted(len(led.config), "changed setting", "changed settings"))
+    if modules:
+        parts.append(_counted(len(modules), "loaded module", "loaded modules"))
+    plan.summary = "Remove what AirDriver added: " + ", ".join(parts) + "."
+
+    if modules:
+        lines = [f"modprobe -r {q(m)} 2>/dev/null || true" for m in modules]
+        lines += lines      # a second pass catches a module freed by the first
+        lines.append("for m in " + " ".join(q(m) for m in modules) + "; do")
+        lines.append('  if [ -d "/sys/module/$m" ]; then echo "[airdriver] $m is in use: it stays '
+                     'loaded until the adapter is unplugged or the board restarts"; fi')
+        lines.append("done")
+        shown = ", ".join(modules[:4]) + (f" and {len(modules) - 4} more" if len(modules) > 4 else "")
+        plan.steps.append(Step(title=f"Unload the modules it loaded: {shown}",
+                               shell="\n".join(lines), privileged=True, optional=True))
+    for d in led.dkms:
+        plan.steps.append(Step(
+            title=f"Remove the built driver {d}", privileged=True, optional=True,
+            shell=f"dkms remove {q(d)} --all || echo \"[airdriver] dkms could not remove {d}; "
+                  "its files are deleted below\""))
+    if led.packages:
+        every = " ".join(q(p) for p in led.packages)
+        each = " ".join("-e " + q(p) for p in led.packages)
+        shown = ", ".join(led.packages[:5]) + (f" and {len(led.packages) - 5} more"
+                                               if len(led.packages) > 5 else "")
+        plan.steps.append(Step(
+            title=f"Remove {_counted(len(led.packages), 'package', 'packages')} it installed: {shown}",
+            shell=_PURGE.replace("__ALL__", every).replace("__EACH__", each), privileged=True))
+    for path, b64 in sorted(led.config.items()):
+        raw = base64.b64decode(b64)
+        try:
+            text = raw.decode("utf-8")
+            plan.steps.append(Step(title=f"Put {path} back as it was", kind="write", path=path,
+                                   content=text, privileged=True))
+        except UnicodeDecodeError:
+            plan.steps.append(Step(title=f"Put {path} back as it was", privileged=True,
+                                   shell=f"printf %s {q(b64)} | base64 -d > {q(path)}"))
+    # Files one by one while they are few, so each is named on the review;
+    # beyond that, one step per directory.
+    if len(led.files) <= 6:
+        for f in led.files:
+            plan.steps.append(Step(title=f"Delete {f}", shell=f"rm -f -- {q(f)}",
+                                   privileged=True, optional=True))
+    else:
+        by_dir: dict = {}
+        for f in led.files:
+            by_dir.setdefault(os.path.dirname(f), []).append(f)
+        for d, files in sorted(by_dir.items()):
+            plan.steps.append(Step(
+                title=f"Delete {_counted(len(files), 'file', 'files')} it created in {d}",
+                shell="\n".join(f"rm -f -- {q(f)}" for f in files),
+                privileged=True, optional=True))
+    for d in led.dirs:
+        plan.steps.append(Step(title=f"Delete {d}", shell=f"rm -rf -- {q(d)}",
+                               privileged=True, optional=True))
+    if led.dkms or led.files or led.dirs or led.packages:
+        plan.steps.append(Step(title="Rebuild module dependency map",
+                               shell="if command -v depmod >/dev/null 2>&1; then depmod -a; fi",
+                               privileged=True, optional=True))
+    plan.steps.append(Step(title="Forget AirDriver's own records and radio-test results", kind="note"))
+
+    if led.upgraded:
+        names = ", ".join(u[0] for u in led.upgraded[:4])
+        plan.warnings.append(f"{_counted(len(led.upgraded), 'package was', 'packages were')} updated "
+                             f"along the way ({names}) and stay updated.")
+    if led.interrupted:
+        plan.warnings.append("One run was cut off before it could write down what it did. "
+                             "Everything that changed until the next run is counted as its own: "
+                             "read the list before you confirm.")
+    if modules:
+        plan.warnings.append("A driver this kernel ships loads again by itself the next time "
+                             "its adapter is plugged in. That is how the board was before.")
+    return guard(plan, device)
 
 
 def tools_plan(device: Device) -> Guarded:

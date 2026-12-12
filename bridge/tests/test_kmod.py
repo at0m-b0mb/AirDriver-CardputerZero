@@ -171,3 +171,45 @@ class WhatTheKernelDidWithIt(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ALookIsQuick(unittest.TestCase):
+    """Matching one adapter against a whole kernel's table must not compile a
+    pattern per alias: that took 14 s per look on the device."""
+
+    def setUp(self):
+        from airdriver_cz import kmod
+        self.kmod = kmod
+        lines = [f"alias usb:v{v:04X}p{p:04X}d*dc*dsc*dp*ic*isc*ip*in* other_{v:x}"
+                 for v in range(0x1000, 0x1040) for p in range(0x2000, 0x2090)]   # 9216 plain ids
+        lines += ["alias usb:v0E8Dp7961d*dc*dsc*dp*ic*isc*ip*in* mt7921u",
+                  "alias usb:v0E8Dp*d*dc*dsc*dp*icFFiscFFipFFin* mt_family",
+                  "alias usb:v*p*d*dc*dsc*dp*ic08isc06ip50in* usb_storage",
+                  "alias usb:v0E8Dp7961d*dc*dsc*dp*icE0isc01ip01in* btusb"]
+        self.table = kmod.KernelTable(kernel="test", source="modules.alias")
+        kmod._parse_alias_lines(lines, self.table)
+        self.alias = ["usb:v0E8Dp7961d0100dcEFdsc02dp01icFFiscFFipFFin03",
+                      "usb:v0E8Dp7961d0100dcEFdsc02dp01icE0isc01ip01in00"]
+
+    def test_the_right_modules_claim_it(self):
+        mods = {c.module: c.exact for c in self.table.claims_for_modalias(self.alias)}
+        # mt_family names the vendor and any product: a claim, not an exact one
+        self.assertEqual(mods, {"mt7921u": True, "btusb": True, "mt_family": False})
+
+    def test_it_matches_a_handful_of_patterns_not_thousands(self):
+        import fnmatch
+        calls = []
+        real = fnmatch.fnmatchcase
+        fnmatch.fnmatchcase = lambda a, b: calls.append(b) or real(a, b)
+        try:
+            self.table.claims_for_modalias(self.alias)
+            self.table.claims_for_id("0e8d:7961")
+        finally:
+            fnmatch.fnmatchcase = real
+        self.assertLess(len(calls), 40, len(calls))
+
+    def test_by_id_gives_the_same_answer_as_before(self):
+        mods = {c.module for c in self.table.claims_for_id("0e8d:7961")}
+        self.assertEqual(mods, {"mt7921u", "btusb", "mt_family"})
+        self.assertEqual(self.table.claims_for_id("1000:2000")[0].module, "other_1000")
+        self.assertEqual(self.table.claims_for_id("ffff:ffff"), [])

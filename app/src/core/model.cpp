@@ -1,5 +1,7 @@
 #include "model.h"
 
+#include <algorithm>
+
 #include <nlohmann/json.hpp>
 
 namespace core {
@@ -172,6 +174,14 @@ Snapshot parse_snapshot(const std::string& text) {
     s.device.swap_total_mb = opt_num(d, "swap_total_mb");
     s.device.disk_free_mb = opt_num(d, "disk_free_mb");
     s.device.usb_a_on = opt_flag(d, "usb_a_on");
+    const auto& ad = obj(j, "added");
+    s.added.packages = std::max(0, num(ad, "packages"));
+    s.added.drivers = std::max(0, num(ad, "drivers"));
+    s.added.files = std::max(0, num(ad, "files"));
+    s.added.config = std::max(0, num(ad, "config"));
+    s.added.modules = std::max(0, num(ad, "modules"));
+    s.added.lasting = flag(ad, "lasting");
+    s.added.interrupted = flag(ad, "interrupted");
     s.device.build_risks = strs(d, "build_risks");
     for (const auto& o : arr(d, "onboard")) {
         if (o.is_object()) {

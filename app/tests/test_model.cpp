@@ -110,6 +110,17 @@ int main() {
     // The switch page shows only on a plain false: absent or a wrong type is
     // "not known", and the ordinary empty page is the safe thing to show.
     CHECK(!weird.device.usb_a_on.has_value());
+    // What AirDriver added: absent means nothing, and odd values never go negative.
+    CHECK(!s.added.any());
+    Snapshot some = parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{},"added":{"packages":5,"drivers":1,"files":2,"config":0,"modules":1,"lasting":true,"interrupted":true}})");
+    CHECK(some.ok && some.added.any() && some.added.lasting && some.added.interrupted);
+    CHECK_EQ(some.added.packages, 5);
+    CHECK_EQ(some.added.files, 2);
+    Snapshot loaded_only = parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{},"added":{"modules":2,"lasting":false}})");
+    CHECK(loaded_only.added.any() && !loaded_only.added.lasting);
+    Snapshot odd = parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{},"added":{"packages":-3,"lasting":"yes"}})");
+    CHECK(odd.ok && !odd.added.any());
+    CHECK_EQ(odd.added.packages, 0);
     Snapshot off = parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_a_on":false}})");
     CHECK(off.ok && off.device.usb_a_on.has_value() && !*off.device.usb_a_on);
     CHECK(!parse_snapshot(R"({"t":"snapshot","adapters":[],"device":{"usb_a_on":"no"}})").device.usb_a_on.has_value());

@@ -42,6 +42,31 @@ def norm(module: str) -> str:
     return (module or "").replace("-", "_").lower()
 
 
+_WILD = re.compile(r"[*?\[]")
+
+
+def _glob(value: str, pattern: str) -> bool:
+    """fnmatch, without compiling a regular expression for a pattern that has
+    no wildcard in it. A kernel's alias table is some nine thousand patterns,
+    nearly all of them plain; compiling each cost fourteen seconds per look at
+    one adapter on a Cardputer Zero's single small core."""
+    if not _WILD.search(pattern):
+        return value == pattern
+    return fnmatch.fnmatchcase(value, pattern)
+
+
+def _alias_ids(alias: str) -> Optional[tuple]:
+    """(vendor, product) as a device's modalias or an alias pattern spells them."""
+    m = _USB_ALIAS.match(alias) or _PCI_ALIAS.match(alias)
+    return (m.group(1).upper(), m.group(2).upper()) if m else None
+
+
+def _cannot_be(want: Optional[str], pattern: str) -> bool:
+    """True when a plain (wildcard-free) id pattern names another id."""
+    return (want is not None and not _WILD.search(pattern) and len(pattern) == len(want)
+            and pattern.upper() != want)
+
+
 @dataclass
 class Claim:
     module: str
@@ -74,7 +99,7 @@ class KernelTable:
                 continue  # class-wide (usb-storage and friends): says nothing about this device
             vv = V if len(vpat) <= 4 else V.rjust(8, "0")
             pp = P if len(ppat) <= 4 else P.rjust(8, "0")
-            if fnmatch.fnmatchcase(vv, vpat.upper()) and fnmatch.fnmatchcase(pp, ppat.upper()):
+            if _glob(vv, vpat.upper()) and _glob(pp, ppat.upper()):
                 exact = "*" not in vpat and "*" not in ppat
                 prev = seen.get(mod)
                 if prev is None or (exact and not prev.exact):
@@ -85,10 +110,16 @@ class KernelTable:
         """Exactly what modprobe would match for a plugged-in device."""
         seen: dict[str, Claim] = {}
         for alias in modaliases:
+            ids = _alias_ids(alias)
+            av, ap = ids if ids else (None, None)
             for vpat, ppat, full, mod in self._usb + self._pci:
                 if vpat == "*" and ppat == "*":
                     continue
-                if fnmatch.fnmatchcase(alias, full):
+                # Nearly every alias names one vendor and product outright; an
+                # alias for another device is ruled out without matching.
+                if _cannot_be(av, vpat) or _cannot_be(ap, ppat):
+                    continue
+                if _glob(alias, full):
                     exact = "*" not in vpat and "*" not in ppat
                     if mod not in seen or (exact and not seen[mod].exact):
                         seen[mod] = Claim(mod, exact, norm(mod) in self._wireless)

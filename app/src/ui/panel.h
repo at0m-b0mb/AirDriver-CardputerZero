@@ -67,7 +67,8 @@ public:
 
 private:
     struct Job;
-    enum class RunKind { Install, Build, Radio, Tools, Rebuild };
+    enum class RunKind { Install, Build, Radio, Tools, Rebuild, Restore };
+    bool from_device() const;
 
     // bridge
     std::vector<std::string> args_for(RunKind kind) const;
@@ -176,6 +177,9 @@ private:
     // hotplug
     std::string usb_signature_;
     std::chrono::steady_clock::time_point next_hotplug_{};
+    std::chrono::steady_clock::time_point next_recheck_{};
+    std::chrono::steady_clock::time_point last_snapshot_{};
+    int rechecks_left_ = 0;
     bool want_snapshot_ = false;
     bool want_internet_ = false;
 

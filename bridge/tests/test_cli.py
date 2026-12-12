@@ -261,3 +261,40 @@ class StopInsideAStep(unittest.TestCase):
         finally:
             sys.path.pop(0)
         self.assertFalse(issubclass(cli.Stopped, Exception))
+
+
+@unittest.skipUnless(DEMO, "the simulator's sample ledger")
+class UndoOverTheBridge(unittest.TestCase):
+    def test_the_snapshot_says_what_was_added(self):
+        _rc, (s,), _ = bridge("snapshot", "--no-internet")
+        self.assertEqual(s["added"]["packages"], 5)
+        self.assertTrue(s["added"]["lasting"])
+        env = dict(os.environ, AIRDRIVER_CZ_DEMO_ADDED="none")
+        _rc, (s,), _ = bridge("snapshot", "--no-internet", env=env)
+        self.assertFalse(s["added"]["lasting"])
+
+    def test_the_plan_and_the_run_agree(self):
+        _rc, (p,), _ = bridge("plan", "restore")
+        self.assertTrue(p["runnable"])
+        self.assertEqual(p["method"], "restore")
+        rc, lines, _ = bridge("run", "restore", "--expect", p["digest"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(lines[-1]["ok"])
+        self.assertFalse(lines[-1]["left"]["lasting"])
+        rc, lines, _ = bridge("run", "restore", "--expect", "0" * 16)
+        self.assertEqual(lines[-1]["code"], "plan_changed")
+
+    def test_nothing_added_is_not_runnable(self):
+        env = dict(os.environ, AIRDRIVER_CZ_DEMO_ADDED="none")
+        _rc, (p,), _ = bridge("plan", "restore", env=env)
+        self.assertFalse(p["runnable"])
+
+
+class WhatTheDemoSaysItWouldRun(unittest.TestCase):
+    def test_it_names_the_command_not_the_scripts_preamble(self):
+        from airdriver_cz import cli
+        script = ("set -e\nexport LC_ALL=C\n# why\nothers() {\n  apt-get -s purge \"$@\"\n}\n"
+                  "EXTRA=\"$(others iw)\"\nif [ -z \"$EXTRA\" ]; then\n  apt-get purge -y iw\nfi\n")
+        self.assertEqual(cli._first_command(script), "apt-get purge -y iw")
+        self.assertEqual(cli._first_command("depmod -a"), "depmod -a")
+        self.assertEqual(cli._first_command(""), "")

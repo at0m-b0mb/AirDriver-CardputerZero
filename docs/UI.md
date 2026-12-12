@@ -37,6 +37,20 @@ person with taste, in the same family as Quish and the P4wnP1 panel.
 - **Rhythm.** 8 px outer margin, 4 px steps inside, 6 px card radius, the same
   header and foot on every screen.
 
+- **The list is alive, and says so.** Under a short list one tiny line says the
+  port is watched, with a dot that breathes; the empty page's socket has a ring
+  that pulses. When the watch finds something a toast names it ("Found
+  MediaTek MT7921AU", "... is working", "... did not start"). Nothing asks for
+  a key to refresh.
+- **Device page keys are only the ones with work to do**: T when a tool is
+  missing, R when there is a built driver, U when AirDriver has added
+  something. The page's second block says what is added, or that the system is
+  as it was.
+- **Plans speak plainly.** The engine's step names are reworded in
+  `bridge/airdriver_cz/plans.py` (`plain_words`) before they reach the screen.
+- **Cautions are notes.** Each has a mark at its left edge and body-colour
+  text; amber is for the mark, not for three lines of text.
+
 Not allowed: emoji or icons in place of words, a grid of identical cards, a
 hint under every line, generic page names, framework blue, gradients, shadows.
 

@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+Undo, a list that keeps itself up to date, and a look at every screen.
+
+- **Undo (U on the Device page).** Every run now writes down exactly what it
+  added: packages that were not installed before, built drivers, files and
+  source trees it created, settings files it changed (with their old
+  contents), modules it loaded. U removes exactly that, in order, after the
+  usual review and password, and nothing that was there before. A package
+  something else has come to need is kept and named. The Device page says what
+  is currently added, or that the system is as it was.
+- **`apt purge airdriver-cz` cleans up too**: built drivers no package owns,
+  created files, changed settings, its own records and each user's theme
+  setting; it prints the packages it cannot remove from inside a package
+  removal, with the command for them.
+- **Adapters are found by themselves.** The bus watch now also sees a driver
+  binding or letting go and an interface appearing, not only a device arriving,
+  and keeps looking while an adapter is Starting. The empty page says it is
+  looking, the list says the port is watched, and a short note names what was
+  found.
+- **A look at an adapter takes 3 s instead of 14 s on the device.** Matching
+  one adapter against the kernel's nine thousand driver aliases compiled a
+  pattern for each. Plain aliases are now compared directly. This was the wait
+  before the list updated, on "Working out the plan", and before a run's first
+  line.
+- **Plans in plain words.** Step names and summaries written for a desktop
+  terminal ("Ensure firmware blob ... is installed", "Selected 'apt' driver
+  path.") are reworded for this screen; what runs is unchanged. "(optional)"
+  is no longer appended to steps. Cautions on an adapter's page are separate
+  notes, not one amber paragraph.
+- Test: the real-sudo container test now installs for real, leaves a file, a
+  changed setting and a source tree, and checks that undo, and separately the
+  purge, put the system back exactly; its stop check no longer races a quick
+  first step.
+
 First run on a Cardputer Zero (2026-12-12), and what it showed.
 
 - **It says when the USB-A port is off.** With the USB-SW slider on USB no

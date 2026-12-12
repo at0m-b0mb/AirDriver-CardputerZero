@@ -92,6 +92,19 @@ struct Device {
     std::vector<std::string> build_risks;
 };
 
+// What AirDriver has added to this system and is still there (the bridge's
+// ledger). `lasting` is false when a restart alone would clear it.
+struct Added {
+    int packages = 0;
+    int drivers = 0;
+    int files = 0;
+    int config = 0;
+    int modules = 0;
+    bool lasting = false;
+    bool interrupted = false;
+    bool any() const { return lasting || modules > 0; }
+};
+
 struct Snapshot {
     bool ok = false;
     std::string error;
@@ -104,6 +117,7 @@ struct Snapshot {
     int db_ids = 0;
     Device device;
     std::vector<Adapter> adapters;
+    Added added;
 };
 
 struct PlanStep {

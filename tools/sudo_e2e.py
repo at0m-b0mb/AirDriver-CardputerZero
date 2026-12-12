@@ -23,6 +23,7 @@ REFUSAL_SIGNS = ("incorrect password", "sorry, try again", "a password is requir
                  "is not in the sudoers", "not allowed to execute", "no password was provided",
                  "authentication failure")
 failures = []
+last_stop = {"step": 0}    # the step that was running when run() sent its stop
 
 
 def check(what, ok, detail=""):
@@ -71,6 +72,18 @@ def run(argv, password=None, stop_at_step=None, limit=600):
                 if line.startswith(b"{") and json.loads(line).get("t") == "step" \
                         and json.loads(line).get("i") == stop_at_step:
                     time.sleep(0.4)   # let the step's command get going
+                    # A quick step may have ended in that time and the next one
+                    # begun. Read what has arrived, so the checks know which
+                    # step the stop actually landed in.
+                    while select.select([r_out], [], [], 0)[0]:
+                        more = os.read(r_out, 65536)
+                        if not more:
+                            fds.discard(r_out)
+                            break
+                        out += more
+                    last_stop["step"] = max(
+                        [json.loads(l).get("i", 0) for l in out.split(b"\n")[:-1]
+                         if l.startswith(b"{") and json.loads(l).get("t") == "step"] or [0])
                     for target in (-pid, pid):   # Proc::terminate()
                         try:
                             os.kill(target, signal.SIGTERM)
@@ -103,7 +116,120 @@ def have(tool):
     return shutil.which(tool, path="/usr/sbin:/usr/bin:/sbin:/bin") is not None
 
 
+def packages():
+    out = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${db:Status-Abbrev}\n"],
+                         capture_output=True, text=True).stdout
+    return {l.split()[0] for l in out.splitlines() if l.split()[1:2] and l.split()[1].startswith("ii")}
+
+
+def as_root(argv, limit=600):
+    return subprocess.run(["sudo", "-S", "-k", "-p", "", "--", *argv], input=PASSWORD + "\n",
+                          capture_output=True, text=True, timeout=limit)
+
+
+def ask(*args):
+    return json.loads(subprocess.run([PYTHON, "-I", BRIDGE, *args], capture_output=True, text=True).stdout)
+
+
+STATE = "/var/lib/airdriver-cz"
+EXISTING = "/etc/modprobe.d/existing.conf"     # made by sudo-e2e.sh, before anything ran
+CREATED = "/etc/modprobe.d/airdriver-blacklist.conf"
+TREE = "/usr/src/e2e-driver-1.0"
+# What a driver build leaves besides packages, done as root between the two
+# pictures the ledger takes: a file created, a setting changed, a source tree.
+LEAVE_FILES = f"""
+import sys
+sys.path.insert(0, "/usr/lib/airdriver-cz")
+from airdriver_cz import ledger
+ledger.begin("install", "0bda:8812")
+open({CREATED!r}, "w").write("blacklist rtw88_8812au\\n")
+open({EXISTING!r}, "a").write("options changed by=a-run\\n")
+import os
+os.makedirs({TREE!r})
+open({TREE!r} + "/dkms.conf", "w").write("PACKAGE_NAME=e2e\\n")
+ledger.settle()
+"""
+
+
+def undo_checks(base, original):
+    """A real install, then the undo: the system must be what it was."""
+    led = json.loads(open(STATE + "/ledger.json").read())
+    added = packages() - base
+    check("the ledger holds exactly the packages the runs installed",
+          set(led["packages"]) == added and "iw" in added, f"ledger {led['packages']}, added {sorted(added)}")
+    check("a package that was there before is not in the ledger",
+          not ({"sudo", "python3", "procps"} & set(led["packages"])))
+    st = os.stat(STATE + "/ledger.json")
+    check("the ledger is root's and readable without root", st.st_uid == 0 and (st.st_mode & 0o777) == 0o644)
+
+    r = as_root([PYTHON, "-I", "-c", LEAVE_FILES])
+    check("a run's files, changed setting and source tree are pictured", r.returncode == 0, r.stderr[-300:])
+    led = json.loads(open(STATE + "/ledger.json").read())
+    check("the created file and tree are in the ledger, the changed setting with its old text",
+          CREATED in led["files"] and TREE in led["dirs"] and EXISTING in led["config"],
+          json.dumps({k: led[k] for k in ("files", "dirs")}) + str(list(led["config"])))
+    check("the purge script parses",
+          subprocess.run(["sh", "-n", STATE + "/undo.sh"], capture_output=True).returncode == 0)
+
+    snap = ask("snapshot", "--no-internet")
+    check("the panel is told how much was added",
+          snap["added"]["packages"] == len(added) and snap["added"]["files"] == 2
+          and snap["added"]["config"] == 1 and snap["added"]["lasting"], str(snap["added"]))
+
+    plan = ask("plan", "restore")
+    titles = " | ".join(s["title"] for s in plan["steps"])
+    purge = " ".join(s["cmd"] for s in plan["steps"] if "apt-get purge" in s["cmd"])
+    check("the undo plan, asked without root, names what goes",
+          plan["runnable"] and " iw " in purge + " " and CREATED in titles and TREE in titles
+          and EXISTING in titles, titles[:400])
+    check("a link a package made for itself is not listed as AirDriver's file",
+          "regulatory.db" not in titles, titles[:400])
+    code, events, _, err, _ = run(SUDO + ["run", "restore", "--expect", "0" * 16], password=PASSWORD)
+    check("an undo that is not the reviewed one is refused and removes nothing",
+          (events[-1] if events else {}).get("code") == "plan_changed" and have("iw"))
+    code, events, _, err, _ = run(SUDO + ["run", "restore", "--expect", plan["digest"]], password=PASSWORD)
+    end = events[-1] if events else {}
+    check("the undo runs to the end", code == 0 and end.get("ok") is True,
+          f"exit {code}, last event {end}, stderr {err[-300:]!r}")
+    check("the tools it installed are gone", not have("iw") and not have("aireplay-ng"))
+    now = packages()
+    check("the installed packages are exactly what they were before AirDriver",
+          now == base, f"extra {sorted(now - base)}, missing {sorted(base - now)}")
+    check("the file and the tree it created are gone",
+          not os.path.exists(CREATED) and not os.path.exists(TREE))
+    check("the setting it changed is back as it was", open(EXISTING).read() == original)
+    check("AirDriver's own records are gone", not os.path.exists(STATE))
+    check("the undo says nothing is left", end.get("left", {}).get("lasting") is False, str(end))
+    check("afterwards there is nothing to undo", not ask("plan", "restore")["runnable"])
+    check("and the panel is told nothing is added", not ask("snapshot", "--no-internet")["added"]["lasting"])
+
+
+def purge_checks(base, original):
+    """The package's purge, with things added and no undo run first."""
+    plan = ask("plan", "tools")
+    code, events, _, err, _ = run(SUDO + ["run", "tools", "--expect", plan["digest"]], password=PASSWORD)
+    r = as_root([PYTHON, "-I", "-c", LEAVE_FILES])
+    check("things are added again for the purge", code == 0 and r.returncode == 0 and have("iw")
+          and os.path.exists(CREATED), err[-200:] + r.stderr[-200:])
+    r = as_root(["sh", "/src/app/packaging/postrm", "purge"])
+    check("the purge script runs clean", r.returncode == 0, r.stderr[-300:])
+    check("purge deletes the file and the tree AirDriver created",
+          not os.path.exists(CREATED) and not os.path.exists(TREE))
+    check("purge puts the changed setting back", open(EXISTING).read() == original)
+    check("purge removes AirDriver's records", not os.path.exists(STATE))
+    check("purge names the packages it cannot remove and how to",
+          "apt-get purge" in r.stdout and "iw" in r.stdout, r.stdout[-300:])
+    names = [w for line in r.stdout.splitlines() if "apt-get purge" in line
+             for w in line.split("apt-get purge", 1)[1].split()]
+    r = as_root(["apt-get", "purge", "-y", *names]) if names else None
+    check("that command leaves the packages exactly as before AirDriver",
+          r is not None and r.returncode == 0 and packages() == base,
+          f"extra {sorted(packages() - base)}")
+
+
 def main():
+    base = packages()
+    original = open(EXISTING).read()
     plan = json.loads(subprocess.run([PYTHON, "-I", BRIDGE, "plan", "tools"],
                                      capture_output=True, text=True).stdout)
     digest = plan["digest"]
@@ -142,7 +268,8 @@ def main():
           end.get("t") == "end" and end.get("code") == "stopped" and code == 130,
           f"exit {code}, last event {end}, stderr {err[-200:]!r}")
     check("no later step starts after a stop",
-          not any(e.get("t") == "step" and e.get("i", 0) > 1 for e in events) and not have("iw"))
+          not any(e.get("t") == "step" and e.get("i", 0) > last_stop["step"] for e in events),
+          f"stopped in step {last_stop['step']}, steps seen {[e.get('i') for e in events if e.get('t') == 'step']}")
     check("a stop is answered within ten seconds", took is not None and took < 10, f"{took}")
     time.sleep(0.5)
     check("a stop leaves no bridge or apt process behind", not bridge_processes(), str(bridge_processes()))
@@ -176,6 +303,9 @@ def main():
     plan = json.loads(subprocess.run([PYTHON, "-I", BRIDGE, "plan", "tools"],
                                      capture_output=True, text=True).stdout)
     check("with nothing missing there is nothing to run", not plan["runnable"])
+
+    undo_checks(base, original)
+    purge_checks(base, original)
 
     print()
     print("sudo-e2e: all passed" if not failures else f"sudo-e2e: {len(failures)} FAILED")

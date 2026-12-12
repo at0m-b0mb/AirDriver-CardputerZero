@@ -2,6 +2,12 @@
 #include "check.h"
 #include "keys.h"
 #include "text.h"
+#include "watch.h"
+
+#include <cstdlib>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace core;
 
@@ -58,5 +64,38 @@ int main() {
 
     CHECK_EQ(text::clip("abcdef", 10), std::string("abcdef"));
     CHECK_EQ(text::clip("abcdef", 4), std::string("abc\xE2\x80\xA6"));
+    // The bus watch: the signature must change for everything that changes
+    // what the list should show, not only for a device arriving.
+    {
+        char tmpl[] = "/tmp/airdriver-watch-XXXXXX";
+        const char* made = mkdtemp(tmpl);
+        CHECK(made != nullptr);
+        const std::string root = made ? made : "";
+        auto dir = [&](const std::string& rel) { mkdir((root + rel).c_str(), 0755); };
+        CHECK_EQ(bus_signature(root), std::string(""));          // no bus: the simulator
+        dir("/bus"); dir("/bus/usb"); dir("/bus/usb/devices"); dir("/class"); dir("/class/net");
+        dir("/bus/usb/devices/usb1"); dir("/class/net/wlan0");
+        const std::string only_hub = bus_signature(root);
+        CHECK(!only_hub.empty());
+        dir("/bus/usb/devices/1-1.2"); dir("/bus/usb/devices/1-1.2:1.3");
+        const std::string plugged = bus_signature(root);
+        CHECK(plugged != only_hub);                              // a device arrived
+        const std::string link = root + "/bus/usb/devices/1-1.2:1.3/driver";
+        CHECK(symlink("../../../drivers/mt7921u", link.c_str()) == 0);
+        const std::string bound = bus_signature(root);
+        CHECK(bound != plugged);                                 // its driver bound
+        CHECK(bound.find("1-1.2:1.3=mt7921u") != std::string::npos);
+        dir("/class/net/wlan1");
+        const std::string up = bus_signature(root);
+        CHECK(up != bound);                                      // its interface appeared
+        CHECK(unlink(link.c_str()) == 0);
+        CHECK(bus_signature(root) != up);                        // the driver gave up
+        CHECK_EQ(bus_signature(root), bus_signature(root));      // and it is stable in between
+        for (const char* rel : {"/class/net/wlan1", "/class/net/wlan0", "/class/net", "/class",
+                                "/bus/usb/devices/1-1.2:1.3", "/bus/usb/devices/1-1.2",
+                                "/bus/usb/devices/usb1", "/bus/usb/devices", "/bus/usb", "/bus", ""}) {
+            rmdir((root + rel).c_str());
+        }
+    }
     return finish("text");
 }

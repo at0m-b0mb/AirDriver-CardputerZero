@@ -1,11 +1,29 @@
 #!/bin/sh
-# Purge forgets the radio-test results. Drivers this app installed are NOT
-# removed: they belong to the system now (dkms, apt), and removing a driver
-# someone relies on because they removed a front end would be a surprise.
+# Purge takes away what AirDriver added to the system, as far as a package
+# removal can. The app keeps a ledger of exactly what its runs added and,
+# beside it, a script that removes the part no package owns: built drivers,
+# files it created, settings it changed (put back as they were). That script
+# runs here. Packages the app installed cannot be removed from inside a
+# package removal (dpkg is busy), so the script ends by naming them and the
+# command that removes them; the app's own Undo (Device page, U) does all of
+# it in one go and is the better way.
+#
+# A plain "remove" keeps everything, ledger included, so a reinstall can
+# still undo.
 set -e
 case "$1" in
     purge)
+        undo=/var/lib/airdriver-cz/undo.sh
+        if [ -f "$undo" ] && [ ! -L "$undo" ] && [ "$(stat -c %u "$undo" 2>/dev/null)" = "0" ]; then
+            sh "$undo" || true
+        fi
         rm -rf /var/lib/airdriver-cz
+        # The one thing the app saves per user: the light or dark setting.
+        for d in /home/*/.config/airdriver-cz /root/.config/airdriver-cz; do
+            if [ -d "$d" ] && [ ! -L "$d" ]; then
+                rm -rf "$d"
+            fi
+        done
         ;;
 esac
 exit 0

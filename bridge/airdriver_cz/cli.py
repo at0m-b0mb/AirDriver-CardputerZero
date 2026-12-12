@@ -35,7 +35,7 @@ from airdriver.core.chipset_db import ChipsetDB
 from airdriver.core.installer import Executor
 from airdriver.core.system import SystemInfo
 
-from . import __version__, assess as A, device as D, kmod, plans, proofs, radio
+from . import __version__, assess as A, device as D, kmod, ledger, plans, proofs, radio
 
 USB_ID = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$")
 CHIPSET_ID = re.compile(r"^[a-z0-9_.-]{2,40}$")
@@ -230,7 +230,8 @@ def cmd_snapshot(args) -> int:
            "demo": w.demo, "at": int(time.time()),
            "kernel_table": {"kernel": w.table.kernel, "source": w.table.source},
            "db": {"families": len(w.db), "ids": w.db.usb_id_count()},
-           "device": w.device.to_json(), "adapters": adapters})
+           "device": w.device.to_json(), "adapters": adapters,
+           "added": ledger.summary(added(w))})
     return 0
 
 
@@ -269,7 +270,35 @@ def cmd_lookup(args) -> int:
     return 0
 
 
+DEMO_ADDED_ENV = "AIRDRIVER_CZ_DEMO_ADDED"
+
+
+def _demo_ledger() -> "ledger.Ledger":
+    """The simulator's ledger: what a driver build would have left behind."""
+    if os.environ.get(DEMO_ADDED_ENV) == "none":
+        return ledger.Ledger()
+    return ledger.Ledger(
+        packages=["bc", "build-essential", "dkms", "git", "libelf-dev"],
+        dkms=["rtl88x2bu/5.13.1"],
+        modules=["88x2bu"],
+        files=["/etc/modprobe.d/airdriver-blacklist.conf"],
+        dirs=["/usr/src/rtl88x2bu-5.13.1"],
+        runs=[{"at": "2026-12-12T20:05:53", "kind": "install", "target": "0bda:b812"}])
+
+
+def added(w: World) -> "ledger.Ledger":
+    """What AirDriver has added and is still there."""
+    if w.demo:
+        return _demo_ledger()
+    led = ledger.effective()
+    if led.empty():
+        return led
+    return ledger.still_there(led)
+
+
 def _build_guarded(w: World, args) -> plans.Guarded:
+    if args.kind == "restore":
+        return plans.restore_plan(added(w), w.device)
     if args.kind == "install":
         a = w.find(args.target or "")
         if a is None:
@@ -328,6 +357,10 @@ def cmd_run(args) -> int:
         _emit({"t": "end", "ok": False, "code": "needs_root",
                "message": "Changing drivers needs root; the panel runs this through sudo."})
         return 3
+    if not w.demo:
+        # A run that was killed left its "before" picture behind. Write down
+        # what it added now, as root, before anything else changes.
+        ledger.settle(interrupted=True)
     try:
         g = _build_guarded(w, args)
     except (LookupError, ValueError) as exc:
@@ -363,9 +396,30 @@ def cmd_run(args) -> int:
                            "title": m.group(3)})
                 elif line.strip():
                     _emit({"t": "log", "s": mask_addresses(line.rstrip())[:240]})
-        ok = Executor(w.sysinfo, dry_run=False, step_timeout=g.step_timeout).run(plan, log=log)
+        if args.kind != "restore":
+            # Picture the system before this run, so that whatever it adds can
+            # be taken away again. Settled in `finally`: a run that fails or is
+            # stopped half way has still added things.
+            ledger.begin(args.kind, args.target)
+        try:
+            ok = Executor(w.sysinfo, dry_run=False, step_timeout=g.step_timeout).run(plan, log=log)
+        finally:
+            if args.kind != "restore":
+                ledger.settle()
 
     end = {"t": "end", "ok": ok, "kind": args.kind, "needs_reboot": plan.needs_reboot}
+    if args.kind == "restore":
+        left = _after_restore(w, ok)
+        end["left"] = ledger.summary(left)
+        # What is left is the authority on an undo, not the steps' exit codes:
+        # a step that had nothing to do is not a failure, and steps that all
+        # "succeeded" while something stayed are not a success.
+        if left.lasting():
+            end["ok"] = ok = False
+            end["message"] = "Some of what AirDriver added is still here. Run the undo again to see what."
+        else:
+            end["ok"] = ok = True
+            end["message"] = "Nothing AirDriver added is left on this system."
     if args.kind == "install" and not w.demo:
         # Verification is the authority on whether it worked, not the exit codes.
         time.sleep(2.0)   # give udev a moment to create the interface
@@ -387,14 +441,49 @@ def cmd_run(args) -> int:
     return 0 if ok else 1
 
 
+def _after_restore(w: World, ok: bool) -> "ledger.Ledger":
+    """After an undo: keep a record only of what is really still there. Loaded
+    modules are not kept: a restart clears them, and there is nothing to delete."""
+    if w.demo:
+        return ledger.Ledger()
+    left = ledger.still_there(ledger.load())
+    left.modules = []
+    if left.lasting():
+        ledger.save(left)
+    else:
+        ledger.forget()
+    return left
+
+
+_NOT_A_COMMAND = re.compile(
+    r"^(set |export |#|if |then\b|else\b|elif |fi\b|for |while |do\b|done\b|\}|[A-Za-z_]+=)")
+
+
+def _first_command(script: str) -> str:
+    """The first line of a step's script that does something: not its
+    preamble, a helper it defines, a test or an assignment."""
+    inside = False
+    for line in script.strip().splitlines():
+        l = line.strip()
+        if inside:
+            inside = l != "}"
+            continue
+        if l.endswith("() {"):
+            inside = True
+            continue
+        if l and not _NOT_A_COMMAND.match(l):
+            return l
+    return ""
+
+
 def _demo_run(plan) -> bool:
     """The simulator's install: every real step, announced, none executed."""
     n = len(plan.steps)
     for i, s in enumerate(plan.steps, 1):
         _emit({"t": "step", "i": i, "n": n, "title": s.title})
-        first = (s.shell or (f"write {s.path}" if s.path else "")).strip().splitlines()
+        first = _first_command(s.shell or (f"write {s.path}" if s.path else ""))
         if first:
-            _emit({"t": "log", "s": f"[demo] would run: {first[0][:200]}"})
+            _emit({"t": "log", "s": f"[demo] would run: {first[:200]}"})
         time.sleep(0.35)
     _emit({"t": "log", "s": "[demo] nothing was executed: this is not a Cardputer Zero."})
     return True
@@ -472,7 +561,7 @@ def main(argv: Optional[list] = None) -> int:
     p.set_defaults(fn=cmd_lookup)
     for name, fn in (("plan", cmd_plan), ("run", cmd_run)):
         p = sub.add_parser(name)
-        p.add_argument("kind", choices=["install", "tools", "rebuild", "remove"])
+        p.add_argument("kind", choices=["install", "tools", "rebuild", "remove", "restore"])
         p.add_argument("target", nargs="?")
         p.add_argument("--build", action="store_true",
                        help="build the out-of-tree driver even if the kernel has one")

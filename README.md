@@ -23,7 +23,11 @@ panel built for the Cardputer Zero's 320×170 screen and keyboard.
 ## What it shows
 
 **Adapters.** Every USB Wi-Fi adapter plugged in, best supported first, with a
-verdict and a six-mark readiness chain:
+verdict and a six-mark readiness chain. The list keeps itself up to date: the
+panel watches the USB bus once a second (devices, the driver bound to each,
+network interfaces), reads again when any of it changes, and keeps looking
+while a driver is still starting an adapter, so a verdict moves from Starting
+to Working or Won't start by itself. R reads again by hand.
 
 | Stage | Proven means | Claimed means |
 |---|---|---|
@@ -78,7 +82,8 @@ for the running kernel; the colophon.
 | T | detail | radio test: prove monitor mode and injection |
 | T | device | install iw and aircrack-ng |
 | R | device | rebuild DKMS drivers for the running kernel |
-| R | adapters | read the adapters again (it also updates on hotplug) |
+| U | device | undo: remove everything AirDriver added to the system (see below) |
+| R | adapters | read the adapters again (the list also updates by itself) |
 | D | device | light / dark |
 | Tab | anywhere | next page |
 | F X / Z C | lists | up, down / back, open (as on the other Cardputer apps); hold F or X to keep moving |
@@ -101,6 +106,9 @@ until you press Y.
   after a driver loads skip the board's own radio by name, and a plan that
   would act on every radio at once is refused. Hardware addresses in a run's
   output are masked before they reach the screen.
+- **Nothing it adds is lost track of.** Whatever a run adds is in the ledger
+  before the run's result is shown, even when the run fails or is stopped, and
+  U takes all of it away again.
 - **Done means working.** A run whose steps all succeeded but left the adapter
   without an interface ends as "Not working yet", in amber, with the kernel's
   reason, not as "Done".
@@ -115,6 +123,42 @@ until you press Y.
 - **What you reviewed is what runs.** A plan that arrives for a question you
   have already left is not shown, Y does nothing until the plan has been on
   screen for a moment, and the run carries the reviewed plan's digest.
+
+### Undo: taking it all back
+
+Every run that changes the system is bracketed by two pictures of the places a
+driver install writes to: the installed packages, the DKMS tree, the loaded
+modules, `/etc/modprobe.d` and `/etc/modules-load.d` (with their contents),
+the firmware and module trees, and `/usr/src`. The difference is written to a
+ledger, `/var/lib/airdriver-cz/ledger.json`: the packages that were not there
+before, the built drivers, the files and source trees created (less anything a
+package owns), the settings files changed, with what they held before.
+
+**U on the Device page** shows that list as a plan and, after the same review
+and password as any other change, removes exactly that:
+
+1. unloads the modules a run loaded (never the board's own driver or anything
+   it stands on);
+2. removes the built drivers from DKMS;
+3. purges the packages a run installed. apt is asked first what else would go
+   with them; a package something else has come to need is kept and named;
+4. puts changed settings files back as they were, and deletes the files and
+   source trees that were created;
+5. forgets its own records and the radio-test results.
+
+A package that was installed before AirDriver ran is never in the ledger, so
+it is never removed. Packages a run merely updated stay updated, and the plan
+says so. A run that was killed is settled by the next one, and the plan says
+that too. What an undo does not touch: apt's downloaded package lists, and
+the light or dark setting in `~/.config/airdriver-cz`.
+
+**Removing the app.** `sudo apt purge airdriver-cz` runs the part of the undo
+a package removal can do (built drivers no package owns, created files,
+changed settings, its records, and each user's light/dark setting). dpkg
+cannot remove other packages while it is running, so it ends by printing the
+packages AirDriver installed and the one command that removes them. Running U
+first is the complete way. `apt remove` (without purge) keeps everything,
+ledger included.
 
 ### How it gets root
 
@@ -252,7 +296,7 @@ tried through a powered hub). Everything else is open.
 1. Install the .deb; the launcher shows AirDriver with its icon within a few seconds.
 2. Shift and symbols type correctly in Lookup (`0bda:8812` needs Shift for `:`).
 3. F, X, Z, C move in lists but type as letters in Lookup and the password field.
-4. With nothing plugged in and USB-SW on HUB: "Plug in a Wi-Fi adapter", and `wlan0`
+4. With nothing plugged in and USB-SW on HUB: "Looking for a Wi-Fi adapter", and `wlan0`
    is absent. With USB-SW on USB: the page asks for the slider instead.
 5. Plug an adapter: the list updates within about two seconds.
 6. Install on an in-kernel adapter (rtw88, mt76, ath9k_htc): wrong password says
@@ -271,6 +315,12 @@ tried through a powered hub). Everything else is open.
 14. After closing the app, its log line `lvgl pool: peak N KB of M KB` (journal)
     shows a peak far below the pool; the simulator peaks near 400 KB of the
     device's 8 MB.
+15. After an install or a build: the Device page lists what was added; U removes it,
+    `dpkg -l` shows no package that was not there before, and `/var/lib/airdriver-cz`
+    is gone. (Covered for packages, files, settings and trees by `tools/sudo-e2e.sh`;
+    a real driver build has not been undone on the device.)
+16. Plug an adapter with the app open: it appears without a key, and its verdict
+    settles by itself.
 
 ## Licence
 

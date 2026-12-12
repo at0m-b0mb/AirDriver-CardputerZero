@@ -4,6 +4,7 @@
 #include "logger.h"
 #include "text.h"
 #include "usbsw_frames.h"
+#include "watch.h"
 
 #include <algorithm>
 #include <dirent.h>
@@ -204,7 +205,8 @@ std::string run_title(int kind) {
         case 1: return "Build plan";
         case 2: return "Radio test";
         case 3: return "Install tools";
-        default: return "Rebuild drivers";
+        case 4: return "Rebuild drivers";
+        default: return "Undo what was added";
     }
 }
 
@@ -221,6 +223,17 @@ std::string run_title(int kind) {
 constexpr int32_t kSwitchLoop = 3400;   // one full loop, ms
 constexpr int32_t kSwitchHold = 1000;   // red only: still on USB
 constexpr int32_t kSwitchSlide = 420;   // the slider moving right
+constexpr int kSettlePollSeconds = 5;   // how often to look again while a driver is starting an adapter
+
+// The empty list is not idle: the port is being watched. A ring that swells
+// and fades round the drawn socket says so without a word.
+void pulse_cb(void* var, int32_t t) {
+    auto* ring = static_cast<lv_obj_t*>(var);
+    const int32_t grow = (t * 10) / 1000;                 // 0..10 px each side
+    lv_obj_set_size(ring, 34 + 2 * grow, 14 + 2 * grow);
+    lv_obj_align(ring, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_border_opa(ring, static_cast<lv_opa_t>(200 - (t * 200) / 1000), 0);
+}
 
 void switch_anim_cb(void* var, int32_t t) {
     auto* img = static_cast<lv_obj_t*>(var);
@@ -252,27 +265,6 @@ lv_obj_t* usb_switch(lv_obj_t* parent) {
     lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
     lv_anim_start(&a);
     return img;
-}
-
-std::string usb_signature() {
-    DIR* d = opendir("/sys/bus/usb/devices");
-    if (!d) {
-        return "";
-    }
-    std::vector<std::string> names;
-    while (dirent* e = readdir(d)) {
-        if (e->d_name[0] != '.') {
-            names.emplace_back(e->d_name);
-        }
-    }
-    closedir(d);
-    std::sort(names.begin(), names.end());
-    std::string sig;
-    for (const auto& n : names) {
-        sig += n;
-        sig += ',';
-    }
-    return sig;
 }
 
 } // namespace
@@ -333,7 +325,7 @@ std::string Panel::state_line() const {
     static const char* const pages[] = {"adapters", "lookup", "device"};
     static const char* const flows[] = {"none", "detail", "loading", "review", "password",
                                         "running", "stop-ask", "result"};
-    static const char* const kinds[] = {"install", "build", "radio", "tools", "rebuild"};
+    static const char* const kinds[] = {"install", "build", "radio", "tools", "rebuild", "restore"};
     std::string s = std::string("page=") + pages[static_cast<int>(page_)] +
                     " flow=" + flows[static_cast<int>(flow_)] +
                     " run=" + kinds[static_cast<int>(run_kind_)] +
@@ -473,7 +465,10 @@ void Panel::on_query_done(Job& job) {
             } else {
                 s.device.internet = last_internet_;
             }
-            const size_t before = snap_.adapters.size();
+            std::vector<std::pair<std::string, std::string>> before;   // id, verdict
+            for (const auto& a : snap_.adapters) {
+                before.emplace_back(a.usb_id, a.assessment.verdict);
+            }
             snap_ = std::move(s);
             // Keep the cursor on the same adapter across a refresh.
             int found = -1;
@@ -494,14 +489,39 @@ void Panel::on_query_done(Job& job) {
             if (const auto* a = selected()) {
                 selected_id_ = a->usb_id;
             }
-            if (snapshot_loaded_ && snap_.adapters.size() > before) {
-                toast("Adapter plugged in.");
+            // Say what the watch found: an adapter arriving, leaving, or
+            // settling into working or not, without a key having been pressed.
+            if (snapshot_loaded_) {
+                auto was = [&](const std::string& id) -> const std::string* {
+                    for (const auto& b : before) {
+                        if (b.first == id) return &b.second;
+                    }
+                    return nullptr;
+                };
+                std::string news;
+                for (const auto& a : snap_.adapters) {
+                    const std::string* v = was(a.usb_id);
+                    if (!v) {
+                        news = "Found " + a.title;
+                    } else if (*v != a.assessment.verdict && a.assessment.verdict == "working") {
+                        news = a.title + " is working";
+                    } else if (*v == "starting" && a.assessment.verdict == "failing") {
+                        news = a.title + " did not start";
+                    }
+                }
+                if (news.empty() && snap_.adapters.size() < before.size() && flow_ == Flow::None) {
+                    news = "Adapter unplugged";
+                }
+                if (!news.empty()) {
+                    toast(news);
+                }
             }
         } else {
             snap_.ok = false;
             snap_.error = s.error.empty() ? "The bridge did not answer." : s.error;
         }
         snapshot_loaded_ = true;
+        last_snapshot_ = Clock::now();
     } else if (job.tag == "drivers") {
         drivers_ = core::parse_drivers(body);
         drivers_loaded_ = true;
@@ -528,7 +548,7 @@ void Panel::watch_hotplug() {
         return;
     }
     next_hotplug_ = now + std::chrono::seconds(1);
-    const std::string sig = usb_signature();
+    const std::string sig = core::bus_signature();
     if (sig.empty()) {
         return;   // no sysfs: the simulator
     }
@@ -536,12 +556,39 @@ void Panel::watch_hotplug() {
         usb_signature_ = sig;
         return;
     }
+    // A driver install rebinds the device and changes the bus too; the run's
+    // own end event carries the fresh verdict, so wait for it.
+    const bool busy = flow_ == Flow::Running || flow_ == Flow::StopAsk;
     if (sig != usb_signature_) {
         usb_signature_ = sig;
-        // A driver install rebinds the device and changes this too; the run's
-        // own end event carries the fresh verdict, so wait for it.
-        if (flow_ != Flow::Running && flow_ != Flow::StopAsk) {
+        // The bus changed: a device came or went, a driver bound or let go,
+        // an interface appeared. Read again now, and twice more shortly: the
+        // kernel names a new device before it has finished describing it.
+        rechecks_left_ = 2;
+        next_recheck_ = now + std::chrono::seconds(3);
+        if (!busy) {
             request_snapshot(false);
+        }
+        return;
+    }
+    if (busy) {
+        return;
+    }
+    if (rechecks_left_ > 0 && now >= next_recheck_) {
+        --rechecks_left_;
+        next_recheck_ = now + std::chrono::seconds(5);
+        request_snapshot(false);
+        return;
+    }
+    // An adapter whose driver is still starting it settles without anything
+    // on the bus changing name. While one is on the list, keep looking.
+    const bool watching = flow_ == Flow::None || flow_ == Flow::Detail;
+    if (watching && now - last_snapshot_ >= std::chrono::seconds(kSettlePollSeconds)) {
+        for (const auto& a : snap_.adapters) {
+            if (a.assessment.verdict == "starting") {
+                request_snapshot(false);
+                break;
+            }
         }
     }
 }
@@ -577,6 +624,7 @@ std::vector<std::string> Panel::args_for(RunKind kind) const {
         case RunKind::Radio: return {run_target_};
         case RunKind::Tools: return {"tools"};
         case RunKind::Rebuild: return {"rebuild"};
+        case RunKind::Restore: return {"restore"};
     }
     return {};
 }
@@ -788,8 +836,13 @@ void Panel::on_run_done() {
     mark_dirty();
 }
 
+// Runs started from the Device page go back to it.
+bool Panel::from_device() const {
+    return run_kind_ == RunKind::Tools || run_kind_ == RunKind::Rebuild || run_kind_ == RunKind::Restore;
+}
+
 void Panel::finish_result() {
-    const bool from_device = run_kind_ == RunKind::Tools || run_kind_ == RunKind::Rebuild;
+    const bool from_device = this->from_device();
     flow_ = from_device ? Flow::None : (selected() ? Flow::Detail : Flow::None);
     page_ = from_device ? Page::Device : Page::Adapters;
     drivers_loaded_ = false;
@@ -907,8 +960,7 @@ bool Panel::key(uint32_t raw, bool long_pressed, bool repeat) {
                     confirm_run();
                 }
             } else if (letter == 'n' || k == kEsc) {
-                const bool from_device = run_kind_ == RunKind::Tools || run_kind_ == RunKind::Rebuild;
-                flow_ = from_device ? Flow::None : Flow::Detail;
+                flow_ = from_device() ? Flow::None : Flow::Detail;
                 mark_dirty();
             } else if (k == kUp || k == kDown) {
                 scroll(k == kDown ? 24 : -24);
@@ -917,7 +969,7 @@ bool Panel::key(uint32_t raw, bool long_pressed, bool repeat) {
 
         case Flow::Loading:
             if (k == kEsc) {
-                flow_ = run_kind_ == RunKind::Tools || run_kind_ == RunKind::Rebuild ? Flow::None : Flow::Detail;
+                flow_ = from_device() ? Flow::None : Flow::Detail;
                 mark_dirty();
             }
             return true;
@@ -1015,6 +1067,8 @@ bool Panel::key(uint32_t raw, bool long_pressed, bool repeat) {
             begin_plan(RunKind::Tools);
         } else if (letter == 'r') {
             begin_plan(RunKind::Rebuild);
+        } else if (letter == 'u') {
+            begin_plan(RunKind::Restore);
         } else if (letter == 'd') {
             set_dark(!opts_.dark);
         }
@@ -1231,8 +1285,17 @@ void Panel::draw_footer() {
                 if (scrolls()) hints.push_back({arrows, "read"});
                 hints.push_back({"Tab", "next page"});
             } else {
-                hints = {{"T", "tools"}, {"R", "rebuild"}, {"D", opts_.dark ? "light" : "dark"}};
-                if (scrolls()) hints.push_back({arrows, "read"});
+                // Only the keys that would do something now. Every key still
+                // works; one with nothing to do opens a plan that says so.
+                const auto& d = snap_.device;
+                if (snapshot_loaded_ && !(d.iw && d.aircrack)) hints.push_back({"T", "tools"});
+                if (drivers_loaded_ && !drivers_.drivers.empty()) hints.push_back({"R", "rebuild"});
+                if (snap_.added.any()) hints.push_back({"U", "undo"});
+                const bool reads = scrolls();
+                if (hints.size() + (reads ? 1 : 0) < 4) {
+                    hints.push_back({"D", opts_.dark ? "light" : "dark"});
+                }
+                if (reads) hints.push_back({arrows, "read"});
                 hints.push_back({"Tab", "next"});
             }
             break;
@@ -1334,17 +1397,34 @@ void Panel::draw_adapters(lv_obj_t* area) {
         lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_row(col, 4, 0);
         lv_obj_set_style_pad_hor(col, 24, 0);
-        // A USB-A socket, drawn: the shell and its tongue.
-        lv_obj_t* port = bare(col);
+        // A USB-A socket, drawn: the shell and its tongue, with a ring that
+        // pulses round it while the port is watched.
+        lv_obj_t* stage = bare(col);
+        lv_obj_set_size(stage, 60, 38);
+        lv_obj_t* ring = bare(stage);
+        lv_obj_set_style_border_color(ring, c_.shine, 0);
+        lv_obj_set_style_border_width(ring, 1, 0);
+        lv_obj_set_style_radius(ring, 6, 0);
+        lv_anim_t pulse;
+        lv_anim_init(&pulse);
+        lv_anim_set_var(&pulse, ring);
+        lv_anim_set_exec_cb(&pulse, pulse_cb);
+        lv_anim_set_values(&pulse, 0, 1000);
+        lv_anim_set_duration(&pulse, 1600);
+        lv_anim_set_repeat_delay(&pulse, 500);
+        lv_anim_set_path_cb(&pulse, lv_anim_path_ease_out);
+        lv_anim_set_repeat_count(&pulse, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_start(&pulse);
+        lv_obj_t* port = bare(stage);
         lv_obj_set_size(port, 34, 14);
+        lv_obj_align(port, LV_ALIGN_CENTER, 0, 0);
         lv_obj_set_style_border_color(port, c_.brass, 0);
         lv_obj_set_style_border_width(port, 2, 0);
         lv_obj_set_style_radius(port, 2, 0);
-        lv_obj_set_style_margin_bottom(port, 4, 0);
         rect(port, 4, 3, 22, 4, c_.shine);
-        lv_obj_t* t = text(col, "Plug in a Wi-Fi adapter", fonts_.serif, c_.text);
+        lv_obj_t* t = text(col, "Looking for a Wi-Fi adapter", fonts_.serif, c_.text);
         (void)t;
-        std::string sub = "Use the USB-A port. This list updates by itself.";
+        std::string sub = "Plug one into the USB-A port. It shows up here by itself.";
         lv_obj_t* s = text(col, sub, fonts_.small, c_.text2);
         lv_obj_set_style_text_align(s, LV_TEXT_ALIGN_CENTER, 0);
         if (!snap_.device.onboard.empty()) {
@@ -1426,6 +1506,26 @@ void Panel::draw_adapters(lv_obj_t* area) {
             x += 9;
         }
     }
+    if (n < view::kRowsVisible) {
+        // Room under the last row: say that the list keeps itself up to date.
+        // The dot breathes while the port is watched.
+        const int y = view::kContentHeight - 15;
+        lv_obj_t* dot = rect(area, 12, y + 4, 5, 5, c_.shine);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_anim_t breathe;
+        lv_anim_init(&breathe);
+        lv_anim_set_var(&breathe, dot);
+        lv_anim_set_exec_cb(&breathe, [](void* var, int32_t v) {
+            lv_obj_set_style_bg_opa(static_cast<lv_obj_t*>(var), static_cast<lv_opa_t>(v), 0);
+        });
+        lv_anim_set_values(&breathe, 255, 70);
+        lv_anim_set_duration(&breathe, 900);
+        lv_anim_set_playback_duration(&breathe, 900);
+        lv_anim_set_repeat_count(&breathe, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_start(&breathe);
+        lv_obj_t* w = text(area, "Watching the USB-A port: adapters appear by themselves", fonts_.tiny, c_.text2);
+        lv_obj_set_pos(w, 22, y);
+    }
     if (n > view::kRowsVisible) {
         const int h = view::kContentHeight - 6;
         const int th = std::max(12, h * view::kRowsVisible / n);
@@ -1494,8 +1594,17 @@ void Panel::draw_detail(lv_obj_t* col) {
     if (!as.detail.empty()) {
         para(k, as.detail, fonts_.small, c_.text2);
     }
+    // Cautions: each its own note, marked at the left edge, so two of them
+    // do not read as one paragraph.
     for (const auto& caution : as.cautions) {
-        para(col, caution, fonts_.small, c_.warn);
+        lv_obj_t* note = bare(col);
+        lv_obj_set_size(note, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_style_border_side(note, LV_BORDER_SIDE_LEFT, 0);
+        lv_obj_set_style_border_width(note, 2, 0);
+        lv_obj_set_style_border_color(note, c_.warn, 0);
+        lv_obj_set_style_pad_left(note, 7, 0);
+        lv_obj_set_style_margin_top(note, 2, 0);
+        para(note, caution, fonts_.small, c_.text);
     }
     if (a->firmware_state == "missing" || a->firmware_state == "partial") {
         std::string m;
@@ -1589,7 +1698,7 @@ void Panel::draw_review(lv_obj_t* col) {
         lv_obj_t* num = text(dot, std::to_string(i++), fonts_.mono, c_.brass);
         lv_obj_center(num);
         const int right = s.privileged ? 36 : 0;
-        lv_obj_t* t = text(row, s.title + (s.optional ? " (optional)" : ""), fonts_.small, c_.text);
+        lv_obj_t* t = text(row, s.title, fonts_.small, c_.text);
         lv_obj_set_pos(t, 21, 1);
         lv_obj_set_width(t, view::kScreenWidth - 2 * view::kPad - 4 - 21 - right);
         lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_WRAP);
@@ -1736,6 +1845,7 @@ void Panel::draw_result(lv_obj_t* col) {
         para(k, e.verdict == "gone" ? "Every step ran, but the adapter is no longer on the USB port."
                                     : "Every step ran, but the adapter still has no interface.",
              fonts_.body, c_.text);
+        para(k, "To take back what was added: Device page, U.", fonts_.small, c_.text2);
     } else if (e.code == "needs_root") {
         para(k, "The bridge did not run as root, so it changed nothing.", fonts_.body, c_.text);
     } else if (!e.text.empty()) {
@@ -1937,6 +2047,39 @@ void Panel::draw_device(lv_obj_t* col) {
     para(k, need.empty() ? "In-kernel drivers load, out-of-tree builds have what they need, and radio tests can run."
                          : need,
          fonts_.small, c_.text);
+
+    // What an undo would take away. The ledger behind it lists exactly what
+    // each run added, so this is a count of real things, not a guess.
+    section(col, "Added by AirDriver", fonts_, c_);
+    {
+        const auto& ad = snap_.added;
+        auto counted = [](int n, const char* one, const char* many) {
+            return std::to_string(n) + " " + (n == 1 ? one : many);
+        };
+        std::string what;
+        auto add = [&](int n, const char* one, const char* many) {
+            if (n <= 0) return;
+            if (!what.empty()) what += ", ";
+            what += counted(n, one, many);
+        };
+        add(ad.packages, "package", "packages");
+        add(ad.drivers, "built driver", "built drivers");
+        add(ad.files, "file", "files");
+        add(ad.config, "changed setting", "changed settings");
+        add(ad.modules, "loaded module", "loaded modules");
+        if (what.empty()) {
+            para(col, "Nothing. This system is as it was before AirDriver.", fonts_.small, c_.text2);
+        } else {
+            para(col, what + ".", fonts_.small, c_.text);
+            para(col, ad.lasting ? "Press U to remove all of it and put changed settings back."
+                                 : "A restart clears this; U does it now.",
+                 fonts_.small, c_.text2);
+            if (ad.interrupted) {
+                para(col, "One run was cut off, so changes made after it are counted too. U shows the list first.",
+                     fonts_.small, c_.warn);
+            }
+        }
+    }
 
     section(col, "The board", fonts_, c_);
     row("Board", d.model.empty() ? "unknown" : d.model, false, c_.text);

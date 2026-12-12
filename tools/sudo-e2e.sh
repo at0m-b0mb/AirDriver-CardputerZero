@@ -9,7 +9,11 @@
 # stops real runs the way the panel does, with no terminal, as under the
 # launcher. See tools/sudo_e2e.py for what is checked.
 #
-# It proves the sudo, signal and stop behaviour. It does not prove anything
+# It then installs for real, leaves a file, a changed setting and a source
+# tree behind as a driver build does, and checks that the undo (and, apart,
+# the package purge) puts the system back exactly as it was.
+#
+# It proves the sudo, signal, stop and undo behaviour. It does not prove anything
 # about a Wi-Fi adapter: there is none in a container.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,6 +24,8 @@ docker run --rm -i --platform linux/arm64 -v "$PWD:/src:ro" debian:trixie-slim b
   mkdir -p /usr/lib/airdriver-cz
   cp -r /src/bridge/airdriver /src/bridge/airdriver_cz /src/bridge/run.py /usr/lib/airdriver-cz/
   find /usr/lib/airdriver-cz -name __pycache__ -prune -exec rm -rf {} +
+  mkdir -p /etc/modprobe.d /usr/src
+  printf "blacklist floppy\n" > /etc/modprobe.d/existing.conf
   useradd -m -G sudo tester
   E2E_PASSWORD="$(head -c 18 /dev/urandom | base64)"
   echo "tester:$E2E_PASSWORD" | chpasswd

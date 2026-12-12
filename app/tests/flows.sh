@@ -56,6 +56,13 @@ expect "a stopped run ends as stopped" "$out" flow=result stopping=1 end=stopped
 out="$(run unproven 'enter,i,y,wait,wait,wait,wait' AIRDRIVER_CZ_BRIDGE="$PWD/tests/unproven_bridge.py")"
 expect "a run that leaves the adapter not working does not say Done" "$out" flow=result run=install end=unproven
 
+# 4c. Undo: from the Device page, U opens the list of what AirDriver added,
+# and Y runs it; with nothing added there is nothing to run.
+out="$(run undo 'tab,tab,u,y,wait,wait,wait,wait')"
+expect "undo is reviewed and runs to its result" "$out" page=device flow=result run=restore plan=restore end=ok
+out="$(run undo-none 'tab,tab,u,y,wait' AIRDRIVER_CZ_DEMO_ADDED=none)"
+expect "with nothing added, Y on the undo does nothing" "$out" page=device flow=review run=restore
+
 # 5. The USB-SW slider on USB: the port is off, nothing is listed, and the
 #    keys that act on an adapter have nothing to act on.
 out="$(run portoff 'enter,i,b,t' AIRDRIVER_CZ_DEMO_PORT=off)"
